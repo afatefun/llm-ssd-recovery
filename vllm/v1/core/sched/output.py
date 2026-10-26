@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -264,6 +264,10 @@ class SchedulerOutput:
     # Only used for v2 model runner.
     preempted_req_ids: set[str] | None = None
 
+    # Requests whose worker-side state must be rebuilt from scheduled_new_reqs.
+    # Unlike preemption, this does not release scheduler-owned KV blocks.
+    model_runner_reset_req_ids: set[str] = field(default_factory=set)
+
     # Whether any of the scheduled requests use structured output.
     # Set only in async scheduling case.
     has_structured_output_requests: bool = False
@@ -303,6 +307,14 @@ class SchedulerOutput:
     # Dynamic speculative decoding: optimal K chosen by scheduler.
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
+
+    # Benchmark-only KV hole recovery profiling metadata. These fields remain
+    # inert unless KV_HOLE_PROFILE=1 and let worker-side CUDA timings be joined
+    # with scheduler and engine-core timings by step ID.
+    profile_step_id: int = 0
+    profile_phase: str | None = None
+    profile_recovery_requests: dict[str, dict[str, int]] | None = None
+    profile_recovery_control_us: float = 0.0
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

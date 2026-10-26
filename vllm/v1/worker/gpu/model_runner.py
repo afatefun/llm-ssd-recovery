@@ -19,6 +19,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from contextlib import AbstractContextManager
 from copy import deepcopy
@@ -36,6 +37,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
+    get_tp_group,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
@@ -1096,6 +1098,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         preempted_req_ids = scheduler_output.preempted_req_ids
         if preempted_req_ids:
             finished_req_ids = finished_req_ids.union(preempted_req_ids)
+        if scheduler_output.model_runner_reset_req_ids:
+            finished_req_ids = finished_req_ids.union(
+                scheduler_output.model_runner_reset_req_ids
+            )
         # Sorted so every TP rank frees request slots in the same order.
         # Features like batch-sharded sampling derive rank request ownership
         # from the slot index.
@@ -1638,6 +1644,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        profile_recovery_step = (
+            not dummy_run
+            and os.getenv("KV_HOLE_PROFILE") == "1"
+            and scheduler_output.profile_phase is not None
+        )
+        prepare_cpu_start_ns = (
+            time.perf_counter_ns() if profile_recovery_step else 0
+        )
+        prepare_cuda_start = prepare_cuda_end = None
+        forward_cuda_start = forward_cuda_end = None
+        if profile_recovery_step:
+            prepare_cuda_start = torch.cuda.Event(enable_timing=True)
+            prepare_cuda_end = torch.cuda.Event(enable_timing=True)
+            forward_cuda_start = torch.cuda.Event(enable_timing=True)
+            forward_cuda_end = torch.cuda.Event(enable_timing=True)
+            prepare_cuda_start.record()
+
         if not dummy_run:
             # Update the request states.
             self.update_pp_decode_requests()
@@ -1885,6 +1908,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.model_config, input_batch.num_tokens, ubatch_slices
         )
 
+        prepare_input_cpu_us = (
+            (time.perf_counter_ns() - prepare_cpu_start_ns) / 1000
+            if profile_recovery_step
+            else 0.0
+        )
+        if prepare_cuda_end is not None:
+            prepare_cuda_end.record()
+
         self.step_timing.record_batch(
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
@@ -1906,7 +1937,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 **connector_kwargs, attn_metadata=attn_metadata
             )
+            if forward_cuda_start is not None:
+                forward_cuda_start.record()
             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            if forward_cuda_end is not None:
+                forward_cuda_end.record()
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
@@ -1930,6 +1965,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 is_padding=input_batch.is_padding,
             ):
                 self.kv_connector.pre_forward(**connector_kwargs)
+                if forward_cuda_start is not None:
+                    forward_cuda_start.record()
                 if ubatch_state is not None:
                     assert self.ubatch_runner is not None
                     model_output = self.ubatch_runner.run(
@@ -1946,6 +1983,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 else:
                     # Eager (NONE): call the raw model directly.
                     model_output = self.model(**model_inputs)
+                if forward_cuda_end is not None:
+                    forward_cuda_end.record()
 
         self.kv_connector.finish_forward()
 
@@ -1970,6 +2009,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             routed_experts = capturer.get_routed_experts(slot_mappings, num_toks)
 
         finished_req_ids = scheduler_output.finished_req_ids
+        kv_hole_profile_state = None
+        if profile_recovery_step:
+            assert prepare_cuda_start is not None
+            assert prepare_cuda_end is not None
+            assert forward_cuda_start is not None
+            assert forward_cuda_end is not None
+            kv_hole_profile_state = KVHoleProfileState(
+                step_id=scheduler_output.profile_step_id,
+                phase=scheduler_output.profile_phase or "unknown",
+                request_ids=tuple(scheduler_output.num_scheduled_tokens),
+                scheduled_tokens=tuple(scheduler_output.num_scheduled_tokens.items()),
+                total_tokens=scheduler_output.total_num_scheduled_tokens,
+                prepare_input_cpu_us=prepare_input_cpu_us,
+                prepare_cuda_start=prepare_cuda_start,
+                prepare_cuda_end=prepare_cuda_end,
+                forward_cuda_start=forward_cuda_start,
+                forward_cuda_end=forward_cuda_end,
+            )
+
         self.execute_model_state = ExecuteModelState(
             input_batch=input_batch,
             attn_metadata=attn_metadata,
@@ -1981,6 +2039,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ec_connector_output=ec_connector_output,
             routed_experts=routed_experts,
             cudagraph_stats=cudagraph_stats,
+            kv_hole_profile_state=kv_hole_profile_state,
         )
 
         if not self.is_last_pp_rank:
@@ -2011,6 +2070,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ec_connector_output = self.execute_model_state.ec_connector_output
         routed_experts = self.execute_model_state.routed_experts
         cudagraph_stats = self.execute_model_state.cudagraph_stats
+        kv_hole_profile_state = self.execute_model_state.kv_hole_profile_state
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -2178,6 +2238,37 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         model_runner_output.kv_connector_output = kv_connector_output
         model_runner_output.ec_connector_output = ec_connector_output
 
+        if kv_hole_profile_state is not None:
+            kv_hole_profile_state.forward_cuda_end.synchronize()
+            prepare_input_gpu_ms = (
+                kv_hole_profile_state.prepare_cuda_start.elapsed_time(
+                    kv_hole_profile_state.prepare_cuda_end
+                )
+            )
+            forward_cuda_ms = kv_hole_profile_state.forward_cuda_start.elapsed_time(
+                kv_hole_profile_state.forward_cuda_end
+            )
+            request_ids = ",".join(kv_hole_profile_state.request_ids)
+            scheduled = ",".join(
+                f"{req_id}:{count}"
+                for req_id, count in kv_hole_profile_state.scheduled_tokens
+            )
+            logger.info(
+                "KV_HOLE_PROFILE_WORKER step_id=%d tp_rank=%d phase=%s "
+                "prepare_input_cpu_us=%.3f prepare_input_gpu_ms=%.6f "
+                "forward_cuda_ms=%.6f total_tokens=%d request_ids=%s "
+                "scheduled=%s",
+                kv_hole_profile_state.step_id,
+                get_tp_group().rank_in_group,
+                kv_hole_profile_state.phase,
+                kv_hole_profile_state.prepare_input_cpu_us,
+                prepare_input_gpu_ms,
+                forward_cuda_ms,
+                kv_hole_profile_state.total_tokens,
+                request_ids,
+                scheduled,
+            )
+
         return async_output
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
@@ -2313,6 +2404,20 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     routed_experts: RoutedExpertsTensors | None
     cudagraph_stats: CUDAGraphStat | None
+    kv_hole_profile_state: "KVHoleProfileState | None"
+
+
+class KVHoleProfileState(NamedTuple):
+    step_id: int
+    phase: str
+    request_ids: tuple[str, ...]
+    scheduled_tokens: tuple[tuple[str, int], ...]
+    total_tokens: int
+    prepare_input_cpu_us: float
+    prepare_cuda_start: torch.cuda.Event
+    prepare_cuda_end: torch.cuda.Event
+    forward_cuda_start: torch.cuda.Event
+    forward_cuda_end: torch.cuda.Event
 
 
 class BatchReqState(NamedTuple):

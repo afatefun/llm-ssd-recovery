@@ -4,7 +4,7 @@
 import pytest
 
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
-from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import KVConnectorOutput, KVHoleRecoveryPlan, ModelRunnerOutput
 
 pytestmark = pytest.mark.cpu_test
 
@@ -17,6 +17,7 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
         invalid_block_ids: set[int] | None = None,
         failed_recving: set[str] | None = None,
         expected_finished_count: int = 0,
+        hole_recovery_plans: list[KVHoleRecoveryPlan] | None = None,
     ):
         self.kv_connector_output = KVConnectorOutput(
             finished_sending=finished_sending,
@@ -24,6 +25,7 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
             invalid_block_ids=invalid_block_ids or set(),
             failed_recving=failed_recving or set(),
             expected_finished_count=expected_finished_count,
+            hole_recovery_plans=hole_recovery_plans or [],
         )
 
     def __repr__(self):
@@ -130,3 +132,28 @@ def test_aggregate_workers_output_with_expected_finished_count():
     # NOTE: This is to showcase dynamic update. Workers are responsible for
     # ensuring "req1" termination in this case
     assert aggregator._send_remaining_count["req1"] == 2
+
+
+@pytest.mark.skip_global_cleanup
+def test_aggregate_workers_output_with_hole_recovery_plans():
+    aggregator = KVOutputAggregator(expected_finished_count=1)
+    plan1 = KVHoleRecoveryPlan(
+        request_id="req1",
+        recoverable_end=768,
+        holes=[(256, 512)],
+        loaded_ranges=[(512, 768)],
+    )
+    plan2 = KVHoleRecoveryPlan(
+        request_id="req2",
+        recoverable_end=1024,
+        holes=[(0, 256)],
+        loaded_ranges=[(256, 1024)],
+    )
+
+    output1 = DummyModelRunnerOutput(hole_recovery_plans=[plan1])
+    output2 = DummyModelRunnerOutput(hole_recovery_plans=[plan2])
+
+    aggregated = aggregator.aggregate([output1, output2]).kv_connector_output
+
+    assert aggregated.hole_recovery_plans == [plan1, plan2]
+    assert not aggregated.is_empty()

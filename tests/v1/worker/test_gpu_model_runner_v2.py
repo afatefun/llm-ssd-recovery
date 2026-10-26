@@ -3,12 +3,14 @@
 
 import contextlib
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 
 import vllm.v1.worker.gpu.model_runner as model_runner_module
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -19,6 +21,19 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+
+@pytest.mark.skip_global_cleanup
+def test_finish_requests_removes_hole_recovery_reset_state():
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.pooling_runner = None
+    runner._remove_request = MagicMock(return_value=True)
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.model_runner_reset_req_ids = {"recovering-request"}
+
+    runner.finish_requests(scheduler_output)
+
+    runner._remove_request.assert_called_once_with("recovering-request")
 
 
 def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):

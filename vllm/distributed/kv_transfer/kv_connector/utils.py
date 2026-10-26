@@ -95,6 +95,7 @@ class KVOutputAggregator:
         aggregated_kv_connector_worker_meta = None
         combined_kv_cache_events = None
         invalid_block_ids = set[int]()
+        hole_recovery_plans = []
         for model_runner_output in outputs:
             assert model_runner_output is not None
             kv_output = model_runner_output.kv_connector_output
@@ -157,6 +158,7 @@ class KVOutputAggregator:
                 combined_kv_cache_events.increment_workers(1)
 
             invalid_block_ids |= kv_output.invalid_block_ids
+            hole_recovery_plans.extend(kv_output.hole_recovery_plans)
             self._failed_recving_pending |= kv_output.failed_recving
 
         failed_recving = self._failed_recving_pending & finished_recving
@@ -174,6 +176,7 @@ class KVOutputAggregator:
             kv_connector_worker_meta=aggregated_kv_connector_worker_meta or None,
             invalid_block_ids=invalid_block_ids,
             failed_recving=failed_recving,
+            hole_recovery_plans=hole_recovery_plans,
             expected_finished_count=self._expected_finished_count,
         )
 

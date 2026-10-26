@@ -271,6 +271,14 @@ class SamplerOutput:
 
 
 @dataclass
+class KVHoleRecoveryPlan:
+    request_id: str
+    recoverable_end: int
+    holes: list[tuple[int, int]] = field(default_factory=list)
+    loaded_ranges: list[tuple[int, int]] = field(default_factory=list)
+
+
+@dataclass
 class KVConnectorOutput:
     # [req_ids]
     finished_sending: set[str] | None = None
@@ -284,6 +292,9 @@ class KVConnectorOutput:
     # Receive failures keyed by request identity. This remains unambiguous for
     # hybrid/multi-pool cache layouts where numeric block IDs overlap.
     failed_recving: set[str] = field(default_factory=set)
+    # Non-contiguous KV loads where later ranges were loaded successfully
+    # but earlier ranges must be recomputed before they can be used.
+    hole_recovery_plans: list[KVHoleRecoveryPlan] = field(default_factory=list)
     # Configuration describing how many finished sending/receiving
     # notifications should be expected for each request. This allows
     # handshake-based connectors like Nixl to update the KVOutputAggregator.
@@ -299,6 +310,7 @@ class KVConnectorOutput:
             and not self.kv_cache_events
             and not self.invalid_block_ids
             and not self.failed_recving
+            and not self.hole_recovery_plans
             and not self.kv_connector_worker_meta
         )
 

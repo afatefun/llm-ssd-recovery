@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import json
 import os
 import queue
 import signal
@@ -117,6 +118,7 @@ class EngineCore:
         from vllm.plugins import load_general_plugins
 
         load_general_plugins()
+        self._kv_hole_profile_enabled = os.getenv("KV_HOLE_PROFILE") == "1"
 
         self.vllm_config = vllm_config
         if not vllm_config.parallel_config.data_parallel_rank_local:
@@ -597,24 +599,57 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
+        round_start_ns = time.perf_counter_ns()
+        schedule_start_ns = round_start_ns
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        schedule_us = (time.perf_counter_ns() - schedule_start_ns) / 1000
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
             self.capture_iteration_details(scheduler_output) as iteration_details,
             self.log_error_detail(scheduler_output),
         ):
+            execute_wait_start_ns = time.perf_counter_ns()
             model_output = future.result()
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
+            model_execute_wait_ms = (
+                time.perf_counter_ns() - execute_wait_start_ns
+            ) / 1e6
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
+        output_update_start_ns = time.perf_counter_ns()
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        output_update_us = (time.perf_counter_ns() - output_update_start_ns) / 1000
         self._attach_iteration_details(engine_core_outputs, iteration_details)
+
+        if self._kv_hole_profile_enabled and scheduler_output.profile_phase:
+            request_ids = ",".join(scheduler_output.num_scheduled_tokens)
+            recovery = json.dumps(
+                scheduler_output.profile_recovery_requests or {},
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            logger.info(
+                "KV_HOLE_PROFILE_ENGINE step_id=%d phase=%s schedule_us=%.3f "
+                "model_execute_wait_ms=%.6f output_update_us=%.3f "
+                "round_wall_ms=%.6f recovery_control_us=%.3f "
+                "total_tokens=%d request_ids=%s recovery=%s",
+                scheduler_output.profile_step_id,
+                scheduler_output.profile_phase,
+                schedule_us,
+                model_execute_wait_ms,
+                output_update_us,
+                (time.perf_counter_ns() - round_start_ns) / 1e6,
+                scheduler_output.profile_recovery_control_us,
+                scheduler_output.total_num_scheduled_tokens,
+                request_ids,
+                recovery,
+            )
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 

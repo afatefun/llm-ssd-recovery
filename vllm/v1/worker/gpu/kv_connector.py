@@ -114,6 +114,11 @@ class ActiveKVConnector(KVConnector):
         output.finished_recving = transfer_results.finished_recving or None
         output.failed_recving = transfer_results.failed_recving
         output.invalid_block_ids = self.kv_connector.get_block_ids_with_load_errors()
+        get_hole_recovery_plans = getattr(
+            self.kv_connector, "get_hole_recovery_plans", None
+        )
+        if get_hole_recovery_plans is not None:
+            output.hole_recovery_plans = get_hole_recovery_plans()
         output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
         output.kv_cache_events = self.kv_connector.get_kv_connector_kv_cache_events()
         output.kv_connector_worker_meta = (

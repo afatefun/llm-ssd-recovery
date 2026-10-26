@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -66,7 +67,12 @@ from vllm.v1.metrics.stats import (
     RequestSpecDecodeMetrics,
     SchedulerStats,
 )
-from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import (
+    DraftTokenIds,
+    KVConnectorOutput,
+    KVHoleRecoveryPlan,
+    ModelRunnerOutput,
+)
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
@@ -220,6 +226,9 @@ class Scheduler(SchedulerInterface):
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
+        self._kv_hole_recovery_plans: dict[str, KVHoleRecoveryPlan] = {}
+        self._model_runner_reset_req_ids: set[str] = set()
+        self._kv_hole_recovery_completed_at: dict[str, float] = {}
 
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
@@ -324,6 +333,7 @@ class Scheduler(SchedulerInterface):
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
+        self._kv_hole_profile_enabled = os.getenv("KV_HOLE_PROFILE") == "1"
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -595,6 +605,8 @@ class Scheduler(SchedulerInterface):
         prefill_scheduled = False
         # Whether any scheduled request has a synchronous connector KV load.
         has_sync_kv_loads = False
+        profile_recovery_requests: dict[str, dict[str, int]] = {}
+        profile_recovery_control_ns = 0
 
         # For logging.
         scheduled_timestamp = time.monotonic()
@@ -611,6 +623,7 @@ class Scheduler(SchedulerInterface):
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+            recovery_profile: dict[str, int] | None = None
             if input_budget <= draft_slots:
                 break
 
@@ -653,11 +666,49 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            recovery_plan = self._kv_hole_recovery_plans.get(request.request_id)
+            if recovery_plan is not None:
+                recovery_profile = {
+                    "computed_before": request.num_computed_tokens,
+                    "computed_start": request.num_computed_tokens,
+                    "computed_end": request.num_computed_tokens,
+                    "hole_start": -1,
+                    "hole_end": -1,
+                    "advanced_suffix_tokens": 0,
+                    "scheduled_tokens": 0,
+                }
+                for hole_start, hole_end in recovery_plan.holes:
+                    if hole_end > request.num_computed_tokens:
+                        recovery_profile["hole_start"] = hole_start
+                        recovery_profile["hole_end"] = hole_end
+                        break
+
+            recovery_control_start = (
+                time.perf_counter_ns()
+                if self._kv_hole_profile_enabled and recovery_plan is not None
+                else 0
+            )
+            computed_before_advance = request.num_computed_tokens
+            self._advance_kv_hole_recovery(request, request.num_computed_tokens)
+            if recovery_profile is not None:
+                recovery_profile["computed_start"] = request.num_computed_tokens
+                recovery_profile["advanced_suffix_tokens"] = (
+                    request.num_computed_tokens - computed_before_advance
+                )
             num_new_tokens = (
                 request.num_tokens_with_spec
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
+            num_new_tokens = self._cap_kv_hole_recovery_tokens(
+                request.request_id,
+                request.num_computed_tokens,
+                num_new_tokens,
+            )
+            if recovery_control_start:
+                profile_recovery_control_ns += (
+                    time.perf_counter_ns() - recovery_control_start
+                )
             if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
             num_new_tokens = min(
@@ -798,6 +849,13 @@ class Scheduler(SchedulerInterface):
                 # Cannot schedule this request.
                 break
 
+            if recovery_profile is not None:
+                recovery_profile["scheduled_tokens"] = num_new_tokens
+                recovery_profile["computed_end"] = (
+                    request.num_computed_tokens + num_new_tokens
+                )
+                profile_recovery_requests[request.request_id] = recovery_profile
+
             # Schedule the request.
             scheduled_running_reqs.append(request)
             prefill_scheduled |= request.is_prefill_chunk
@@ -925,7 +983,10 @@ class Scheduler(SchedulerInterface):
                     ) = self._get_local_prefix_cache_hit(request)
 
                     # Get externally-cached tokens if using a KVConnector.
-                    if self.connector is not None:
+                    if (
+                        self.connector is not None
+                        and request.request_id not in self._kv_hole_recovery_plans
+                    ):
                         # Present a block-aligned local hit to the connector so
                         # a strictly longer remote hit can supersede a local
                         # sub-block tail without racing its copy-on-write.
@@ -990,6 +1051,10 @@ class Scheduler(SchedulerInterface):
                     )
                     assert num_computed_tokens <= request.num_tokens
 
+                    num_computed_tokens = self._advance_kv_hole_recovery(
+                        request, num_computed_tokens
+                    )
+
                     # Skip request with pending mm encoding prefetches
                     if self._ec_transfer_pending(request, num_computed_tokens):
                         request_queue.pop_request()
@@ -1011,7 +1076,9 @@ class Scheduler(SchedulerInterface):
                     # latest chunk added, so this branch needs the same gate.
                     new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
                     num_new_local_computed_tokens = 0
-                    num_computed_tokens = request.num_computed_tokens
+                    num_computed_tokens = self._advance_kv_hole_recovery(
+                        request, request.num_computed_tokens
+                    )
 
                     if self._ec_transfer_pending(request, num_computed_tokens):
                         request_queue.pop_request()
@@ -1038,6 +1105,9 @@ class Scheduler(SchedulerInterface):
                     # `request.num_prompt_tokens` to consider the resumed
                     # requests, which have output tokens.
                     num_new_tokens = request.num_tokens - num_computed_tokens
+                    num_new_tokens = self._cap_kv_hole_recovery_tokens(
+                        request.request_id, num_computed_tokens, num_new_tokens
+                    )
 
                     # Pad new decode requests to uniform spec decoding size to
                     # preserve full cudagraph for this step.
@@ -1320,6 +1390,29 @@ class Scheduler(SchedulerInterface):
                     self.kv_cache_manager.get_num_common_prefix_blocks(any_request_id)
                 )
 
+        # A synchronous KV load failure is reported after Model Runner V2 has
+        # already advanced its persistent request state. Re-send the complete
+        # request on the first recovery step so workers rebuild that state from
+        # the scheduler's rolled-back source of truth. Scheduler-owned KV
+        # blocks, including successfully loaded suffix blocks, stay allocated.
+        model_runner_reset_req_ids: set[str] = set()
+        if self.use_v2_model_runner and self._model_runner_reset_req_ids:
+            reset_reqs = [
+                req
+                for req in scheduled_running_reqs
+                if req.request_id in self._model_runner_reset_req_ids
+            ]
+            if reset_reqs:
+                model_runner_reset_req_ids = {
+                    req.request_id for req in reset_reqs
+                }
+                scheduled_running_reqs = [
+                    req
+                    for req in scheduled_running_reqs
+                    if req.request_id not in model_runner_reset_req_ids
+                ]
+                scheduled_new_reqs.extend(reset_reqs)
+
         # Construct the scheduler output.
         if self.use_v2_model_runner:
             scheduled_new_reqs.extend(scheduled_resumed_reqs)
@@ -1327,7 +1420,11 @@ class Scheduler(SchedulerInterface):
             new_reqs_data = [
                 NewRequestData.from_request(
                     req,
-                    req_to_new_blocks[req.request_id].get_block_ids(),
+                    (
+                        self.kv_cache_manager.get_block_ids(req.request_id)
+                        if req.request_id in model_runner_reset_req_ids
+                        else req_to_new_blocks[req.request_id].get_block_ids()
+                    ),
                     req._all_token_ids,
                     uses_mrope=self.model_uses_mrope,
                 )
@@ -1414,6 +1511,7 @@ class Scheduler(SchedulerInterface):
             scheduled_encoder_input_stats=scheduled_encoder_input_stats,
             num_common_prefix_blocks=num_common_prefix_blocks,
             preempted_req_ids=self.reset_preempted_req_ids,
+            model_runner_reset_req_ids=model_runner_reset_req_ids,
             # finished_req_ids is an existing state in the scheduler,
             # instead of being newly scheduled in this step.
             # It contains the request IDs that are finished in between
@@ -1426,6 +1524,30 @@ class Scheduler(SchedulerInterface):
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
+            profile_step_id=self.current_step,
+            profile_phase=(
+                (
+                    "mixed"
+                    if has_sync_kv_loads and profile_recovery_requests
+                    else "initial_kv_load"
+                    if has_sync_kv_loads
+                    else "hole_recompute"
+                    if profile_recovery_requests
+                    else None
+                )
+                if self._kv_hole_profile_enabled
+                else None
+            ),
+            profile_recovery_requests=(
+                (profile_recovery_requests or None)
+                if self._kv_hole_profile_enabled
+                else None
+            ),
+            profile_recovery_control_us=(
+                profile_recovery_control_ns / 1000
+                if self._kv_hole_profile_enabled
+                else 0.0
+            ),
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -1453,6 +1575,9 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        self._model_runner_reset_req_ids.difference_update(
+            model_runner_reset_req_ids
+        )
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -1490,6 +1615,9 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
+        self._model_runner_reset_req_ids.discard(request.request_id)
+        self._kv_hole_recovery_plans.pop(request.request_id, None)
+        self._kv_hole_recovery_completed_at.pop(request.request_id, None)
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._inflight_prefills.discard(request)
@@ -1900,6 +2028,10 @@ class Scheduler(SchedulerInterface):
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
+        if kv_connector_output and kv_connector_output.hole_recovery_plans:
+            self._register_kv_hole_recovery_plans(
+                kv_connector_output.hole_recovery_plans
+            )
         if kv_connector_output and kv_connector_output.failed_recving:
             failed_kv_load_req_ids.update(
                 self._handle_failed_recving(kv_connector_output.failed_recving)
@@ -1973,6 +2105,27 @@ class Scheduler(SchedulerInterface):
             generated_token_ids = (
                 sampled_token_ids[req_index] if sampled_token_ids else []
             )
+            if generated_token_ids and req_id in self._kv_hole_recovery_plans:
+                raise RuntimeError(
+                    "Model runner produced output before KV hole recovery "
+                    f"completed for request {req_id}"
+                )
+            if generated_token_ids and (
+                completed_at := self._kv_hole_recovery_completed_at.pop(req_id, None)
+            ) is not None:
+                first_output_at = time.monotonic()
+                if first_output_at < completed_at:
+                    raise RuntimeError(
+                        "KV hole recovery output timestamp precedes recovery "
+                        f"completion for request {req_id}"
+                    )
+                logger.info(
+                    "KV_HOLE_RECOVERY first_output_accepted request_id=%s "
+                    "timestamp=%.9f recovery_completed_at=%.9f",
+                    req_id,
+                    first_output_at,
+                    completed_at,
+                )
 
             scheduled_spec_token_ids = (
                 scheduler_output.scheduled_spec_decode_tokens.get(req_id)
@@ -2564,6 +2717,9 @@ class Scheduler(SchedulerInterface):
         assert request.is_finished()
 
         self._inflight_prefills.discard(request)
+        self._model_runner_reset_req_ids.discard(request.request_id)
+        self._kv_hole_recovery_plans.pop(request.request_id, None)
+        self._kv_hole_recovery_completed_at.pop(request.request_id, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
         # EC Connector: mirror the KV hook. The contract requires firing
@@ -3163,6 +3319,82 @@ class Scheduler(SchedulerInterface):
 
         return affected_req_ids, total_affected_tokens, blocks_to_evict
 
+    def _register_kv_hole_recovery_plans(
+        self, plans: list[KVHoleRecoveryPlan]
+    ) -> None:
+        for plan in plans:
+            plan.holes.sort()
+            plan.loaded_ranges.sort()
+            self._kv_hole_recovery_plans[plan.request_id] = plan
+            self._kv_hole_recovery_completed_at.pop(plan.request_id, None)
+            logger.warning(
+                "Registered KV hole recovery plan for request %s: holes=%s, "
+                "loaded_ranges=%s, recoverable_end=%d",
+                plan.request_id,
+                plan.holes,
+                plan.loaded_ranges,
+                plan.recoverable_end,
+            )
+            logger.info(
+                "KV_HOLE_RECOVERY recovery_registered request_id=%s "
+                "timestamp=%.9f",
+                plan.request_id,
+                time.monotonic(),
+            )
+
+    def _advance_kv_hole_recovery(
+        self, request: Request, num_computed_tokens: int
+    ) -> int:
+        plan = self._kv_hole_recovery_plans.get(request.request_id)
+        if plan is None:
+            return num_computed_tokens
+
+        advanced = num_computed_tokens
+        while plan.loaded_ranges and advanced == plan.loaded_ranges[0][0]:
+            _start, end = plan.loaded_ranges.pop(0)
+            advanced = end
+
+        plan.holes = [hole for hole in plan.holes if hole[1] > advanced]
+        if advanced != num_computed_tokens:
+            logger.warning(
+                "Advanced request %s across loaded KV suffix to %d tokens",
+                request.request_id,
+                advanced,
+            )
+            request.num_computed_tokens = advanced
+            if self.use_v2_model_runner:
+                # The V2 runner keeps its computed-token counter on GPU. A
+                # scheduler-only jump over loaded KV would leave that counter
+                # at the end of the recomputed hole and prevent the following
+                # hole/tail step from sampling at the correct position.
+                self._model_runner_reset_req_ids.add(request.request_id)
+
+        if advanced >= plan.recoverable_end or (
+            not plan.holes and not plan.loaded_ranges
+        ):
+            self._kv_hole_recovery_plans.pop(request.request_id, None)
+            completed_at = time.monotonic()
+            self._kv_hole_recovery_completed_at[request.request_id] = completed_at
+            logger.info(
+                "KV_HOLE_RECOVERY recovery_complete request_id=%s "
+                "timestamp=%.9f",
+                request.request_id,
+                completed_at,
+            )
+
+        return advanced
+
+    def _cap_kv_hole_recovery_tokens(
+        self, request_id: str, num_computed_tokens: int, num_new_tokens: int
+    ) -> int:
+        plan = self._kv_hole_recovery_plans.get(request_id)
+        if plan is None:
+            return num_new_tokens
+        for start, _end in plan.loaded_ranges:
+            if start > num_computed_tokens:
+                return min(num_new_tokens, start - num_computed_tokens)
+        return num_new_tokens
+
     def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
         """Fail closed for layouts whose block IDs are not globally unique."""
         affected_req_ids: set[str] = set()
@@ -3246,5 +3478,12 @@ class Scheduler(SchedulerInterface):
 
         # Mark async requests with KV load failures for retry once loading completes
         self.failed_recving_kv_req_ids |= async_failed_req_ids
+        if self.use_v2_model_runner:
+            # Every synchronous load failure rolls the scheduler back, not
+            # only failures with a non-contiguous recovery plan. Model Runner
+            # V2 has already advanced its persistent GPU counter for the
+            # failed step, so prefix-only recomputation must rebuild that
+            # state from the scheduler's authoritative truncation point too.
+            self._model_runner_reset_req_ids.update(sync_failed_req_ids)
         # Return sync affected IDs to skip in update_from_output
         return sync_failed_req_ids

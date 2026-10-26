@@ -9,7 +9,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_connector import (
     LMCacheConnectorV1,
     LMCacheKVEvents,
 )
-from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.outputs import KVConnectorOutput, KVHoleRecoveryPlan
 
 
 @pytest.fixture
@@ -195,6 +195,24 @@ class TestGetKVConnectorKVCacheEvents:
 
         events = result.get_all_events()
         assert events[0].parent_block_hash is None
+
+
+@pytest.mark.skip_global_cleanup
+def test_get_hole_recovery_plans_delegates_to_lmcache_engine():
+    connector = object.__new__(LMCacheConnectorV1)
+    connector._lmcache_engine = MagicMock()
+    plans = [
+        KVHoleRecoveryPlan(
+            request_id="req",
+            recoverable_end=768,
+            holes=[(256, 512)],
+            loaded_ranges=[(512, 768)],
+        )
+    ]
+    connector._lmcache_engine.get_hole_recovery_plans.return_value = plans
+
+    assert connector.get_hole_recovery_plans() == plans
+    connector._lmcache_engine.get_hole_recovery_plans.assert_called_once_with()
 
 
 class TestUpdateConnectorOutput:

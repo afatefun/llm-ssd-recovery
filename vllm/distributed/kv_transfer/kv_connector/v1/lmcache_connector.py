@@ -242,6 +242,13 @@ class LMCacheConnectorV1(KVConnectorBase_V1):
         # Fallback for older versions that don't support this method
         return set()
 
+    def get_hole_recovery_plans(self):
+        """Return non-contiguous LMCache load plans from the worker adapter."""
+        method = getattr(self._lmcache_engine, "get_hole_recovery_plans", None)
+        if callable(method):
+            return method()
+        return []
+
     def get_kv_connector_kv_cache_events(self) -> LMCacheKVEvents | None:
         """
         Get the KV connector kv cache events collected during the last interval.

@@ -4,6 +4,7 @@
 import functools
 import gc
 import itertools
+import os
 import threading
 import time
 from collections import defaultdict
@@ -493,6 +494,15 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     slot_mappings: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None
+    kv_hole_profile_state: "KVHoleProfileState | None"
+
+
+class KVHoleProfileState(NamedTuple):
+    prepare_input_cpu_us: float
+    prepare_cuda_start: torch.cuda.Event
+    prepare_cuda_end: torch.cuda.Event
+    forward_cuda_start: torch.cuda.Event
+    forward_cuda_end: torch.cuda.Event
 
 
 class GPUModelRunner(
@@ -4218,6 +4228,21 @@ class GPUModelRunner(
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        profile_recovery_step = (
+            os.getenv("KV_HOLE_PROFILE") == "1"
+            and scheduler_output.profile_phase is not None
+        )
+        prepare_cpu_start_ns = (
+            time.perf_counter_ns() if profile_recovery_step else 0
+        )
+        prepare_cuda_start = prepare_cuda_end = None
+        forward_cuda_start = forward_cuda_end = None
+        if profile_recovery_step:
+            prepare_cuda_start = torch.cuda.Event(enable_timing=True)
+            prepare_cuda_end = torch.cuda.Event(enable_timing=True)
+            forward_cuda_start = torch.cuda.Event(enable_timing=True)
+            forward_cuda_end = torch.cuda.Event(enable_timing=True)
+            prepare_cuda_start.record()
         with (
             record_function_or_nullcontext("gpu_model_runner: preprocess"),
             self.synchronize_input_prep(),
@@ -4423,6 +4448,14 @@ class GPUModelRunner(
                 scheduler_output, num_tokens_padded, intermediate_tensors
             )
 
+        prepare_input_cpu_us = (
+            (time.perf_counter_ns() - prepare_cpu_start_ns) / 1000
+            if profile_recovery_step
+            else 0.0
+        )
+        if prepare_cuda_end is not None:
+            prepare_cuda_end.record()
+
         # Encoder-decoder models can only compile the pure decode steps where no
         # encoder inputs are present. Use eager for the first pass.
         num_encoder_reqs = len(scheduler_output.scheduled_encoder_inputs)
@@ -4460,6 +4493,8 @@ class GPUModelRunner(
                 defer_finalize=defer_kv_connector_finalize,
             ) as kv_connector_output,
         ):
+            if forward_cuda_start is not None:
+                forward_cuda_start.record()
             model_output = self._model_forward(
                 input_ids=input_ids,
                 positions=positions,
@@ -4467,6 +4502,8 @@ class GPUModelRunner(
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
             )
+            if forward_cuda_end is not None:
+                forward_cuda_end.record()
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:
@@ -4526,6 +4563,20 @@ class GPUModelRunner(
                 assert broadcasted is not None
                 logits = broadcasted["logits"]
 
+        kv_hole_profile_state = None
+        if profile_recovery_step:
+            assert prepare_cuda_start is not None
+            assert prepare_cuda_end is not None
+            assert forward_cuda_start is not None
+            assert forward_cuda_end is not None
+            kv_hole_profile_state = KVHoleProfileState(
+                prepare_input_cpu_us,
+                prepare_cuda_start,
+                prepare_cuda_end,
+                forward_cuda_start,
+                forward_cuda_end,
+            )
+
         self.execute_model_state = ExecuteModelState(
             scheduler_output,
             logits,
@@ -4537,6 +4588,7 @@ class GPUModelRunner(
             ec_connector_output,
             cudagraph_stats,
             slot_mappings,
+            kv_hole_profile_state,
         )
         self.kv_connector_output = kv_connector_output
 
@@ -4588,6 +4640,7 @@ class GPUModelRunner(
             ec_connector_output,
             cudagraph_stats,
             slot_mappings,
+            kv_hole_profile_state,
         ) = self.execute_model_state
         # Clear ephemeral state.
         self.execute_model_state = None
@@ -4742,6 +4795,41 @@ class GPUModelRunner(
                 logits,
                 hidden_states,
                 scheduler_output.total_num_scheduled_tokens,
+            )
+
+        if kv_hole_profile_state is not None:
+            (
+                prepare_input_cpu_us,
+                prepare_cuda_start,
+                prepare_cuda_end,
+                forward_cuda_start,
+                forward_cuda_end,
+            ) = kv_hole_profile_state
+            # The synchronous bookkeeping path has already waited for this
+            # step's GPU work. Synchronizing the end event here therefore does
+            # not introduce an additional barrier into the measured forward.
+            forward_cuda_end.synchronize()
+            prepare_input_gpu_ms = prepare_cuda_start.elapsed_time(prepare_cuda_end)
+            forward_cuda_ms = forward_cuda_start.elapsed_time(forward_cuda_end)
+            request_ids = ",".join(scheduler_output.num_scheduled_tokens)
+            scheduled = ",".join(
+                f"{req_id}:{count}"
+                for req_id, count in scheduler_output.num_scheduled_tokens.items()
+            )
+            logger.info(
+                "KV_HOLE_PROFILE_WORKER step_id=%d tp_rank=%d phase=%s "
+                "prepare_input_cpu_us=%.3f prepare_input_gpu_ms=%.6f "
+                "forward_cuda_ms=%.6f total_tokens=%d request_ids=%s "
+                "scheduled=%s",
+                scheduler_output.profile_step_id,
+                get_tp_group().rank_in_group,
+                scheduler_output.profile_phase,
+                prepare_input_cpu_us,
+                prepare_input_gpu_ms,
+                forward_cuda_ms,
+                scheduler_output.total_num_scheduled_tokens,
+                request_ids,
+                scheduled,
             )
 
         if draft_after_bookkeeping:
