@@ -119,6 +119,9 @@ class EngineCore:
 
         load_general_plugins()
         self._kv_hole_profile_enabled = os.getenv("KV_HOLE_PROFILE") == "1"
+        self._kv_hole_decode_profile_enabled = (
+            os.getenv("KV_HOLE_PROFILE_DECODE") == "1"
+        )
 
         self.vllm_config = vllm_config
         if not vllm_config.parallel_config.data_parallel_rank_local:
@@ -627,7 +630,11 @@ class EngineCore:
         output_update_us = (time.perf_counter_ns() - output_update_start_ns) / 1000
         self._attach_iteration_details(engine_core_outputs, iteration_details)
 
-        if self._kv_hole_profile_enabled and scheduler_output.profile_phase:
+        profile_phase = scheduler_output.profile_phase
+        profile_enabled = self._kv_hole_profile_enabled or (
+            self._kv_hole_decode_profile_enabled and profile_phase == "decode"
+        )
+        if profile_enabled and profile_phase:
             request_ids = ",".join(scheduler_output.num_scheduled_tokens)
             recovery = json.dumps(
                 scheduler_output.profile_recovery_requests or {},
@@ -640,7 +647,7 @@ class EngineCore:
                 "round_wall_ms=%.6f recovery_control_us=%.3f "
                 "total_tokens=%d request_ids=%s recovery=%s",
                 scheduler_output.profile_step_id,
-                scheduler_output.profile_phase,
+                profile_phase,
                 schedule_us,
                 model_execute_wait_ms,
                 output_update_us,

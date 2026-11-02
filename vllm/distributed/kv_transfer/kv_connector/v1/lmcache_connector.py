@@ -249,6 +249,33 @@ class LMCacheConnectorV1(KVConnectorBase_V1):
             return method()
         return []
 
+    def peek_sync_load_failed(self) -> bool:
+        method = getattr(self._lmcache_engine, "peek_sync_load_failed", None)
+        return bool(method()) if callable(method) else False
+
+    def has_range_load_reports(self) -> bool:
+        method = getattr(self._lmcache_engine, "has_range_load_reports", None)
+        return bool(method()) if callable(method) else False
+
+    def get_range_load_reports(self):
+        method = getattr(self._lmcache_engine, "get_range_load_reports", None)
+        return method() if callable(method) else []
+
+    def get_pipelined_recovery_registrations(self):
+        method = getattr(
+            self._lmcache_engine, "get_pipelined_recovery_registrations", None
+        )
+        return method() if callable(method) else []
+
+    def get_range_load_pipeline(self, request_id: str, pipeline_id: str):
+        method = getattr(self._lmcache_engine, "get_range_load_pipeline", None)
+        return method(request_id, pipeline_id) if callable(method) else None
+
+    def cancel_range_load_pipeline(self, request_id: str, pipeline_id: str) -> None:
+        method = getattr(self._lmcache_engine, "cancel_range_load_pipeline", None)
+        if callable(method):
+            method(request_id, pipeline_id)
+
     def get_kv_connector_kv_cache_events(self) -> LMCacheKVEvents | None:
         """
         Get the KV connector kv cache events collected during the last interval.

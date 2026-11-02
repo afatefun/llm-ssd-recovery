@@ -16,7 +16,11 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SlidingWindowMLASpec,
 )
-from vllm.v1.outputs import KVHoleRecoveryPlan
+from vllm.v1.outputs import (
+    KVHoleRecoveryPlan,
+    KVPipelinedRecoveryCompletion,
+    KVPipelinedRecoveryRegistration,
+)
 from vllm.v1.request import FinishReason, Request, RequestStatus
 
 from .utils import (
@@ -39,9 +43,7 @@ def _make_get_num_new_matched_tokens(
     return get_num_new_matched_tokens
 
 
-def _schedule_until(
-    scheduler: Scheduler, request: Request, target_tokens: int
-) -> int:
+def _schedule_until(scheduler: Scheduler, request: Request, target_tokens: int) -> int:
     total_scheduled = 0
     while request.num_computed_tokens < target_tokens:
         output = scheduler.schedule()
@@ -65,22 +67,16 @@ def test_running_request_recomputes_hole_then_skips_loaded_suffix(
                 request_id=request.request_id,
                 recoverable_end=48 * scheduler.block_size,
                 holes=[(16 * scheduler.block_size, 32 * scheduler.block_size)],
-                loaded_ranges=[
-                    (32 * scheduler.block_size, 48 * scheduler.block_size)
-                ],
+                loaded_ranges=[(32 * scheduler.block_size, 48 * scheduler.block_size)],
             )
         ]
     )
 
-    first_hole_tokens = _schedule_until(
-        scheduler, request, 32 * scheduler.block_size
-    )
+    first_hole_tokens = _schedule_until(scheduler, request, 32 * scheduler.block_size)
     assert first_hole_tokens == 16 * scheduler.block_size
     assert request.num_computed_tokens == 32 * scheduler.block_size
 
-    advanced = scheduler._advance_kv_hole_recovery(
-        request, request.num_computed_tokens
-    )
+    advanced = scheduler._advance_kv_hole_recovery(request, request.num_computed_tokens)
     assert advanced == 48 * scheduler.block_size
     tail_tokens = _schedule_until(scheduler, request, 64 * scheduler.block_size)
     assert tail_tokens == 16 * scheduler.block_size
@@ -114,9 +110,7 @@ def test_running_request_repeats_alternating_hole_recovery(
         ]
     )
 
-    first_hole_tokens = _schedule_until(
-        scheduler, request, 32 * scheduler.block_size
-    )
+    first_hole_tokens = _schedule_until(scheduler, request, 32 * scheduler.block_size)
     assert first_hole_tokens == 16 * scheduler.block_size
     assert request.num_computed_tokens == 32 * scheduler.block_size
 
@@ -124,9 +118,7 @@ def test_running_request_repeats_alternating_hole_recovery(
         request, request.num_computed_tokens
     )
     assert first_advance == 48 * scheduler.block_size
-    second_hole_tokens = _schedule_until(
-        scheduler, request, 56 * scheduler.block_size
-    )
+    second_hole_tokens = _schedule_until(scheduler, request, 56 * scheduler.block_size)
     assert second_hole_tokens == 8 * scheduler.block_size
     assert request.num_computed_tokens == 56 * scheduler.block_size
 
@@ -141,14 +133,31 @@ def test_running_request_repeats_alternating_hole_recovery(
 
 
 def _set_up_v2_sync_hole_recovery(
-    tmp_path, alternating: bool = False, with_plan: bool = True
+    tmp_path,
+    alternating: bool = False,
+    with_plan: bool = True,
+    batched_segment: bool = False,
+    pipelined_segment: bool = False,
 ):
     (tmp_path / "config.json").write_text(
         '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}'
     )
     scheduler = create_scheduler(
         create_vllm_config(
-            model=str(tmp_path), kv_load_failure_policy="recompute"
+            model=str(tmp_path),
+            kv_load_failure_policy="recompute",
+            kv_connector_extra_config=(
+                {
+                    "kv_hole_recovery_execution": (
+                        "pipelined_segment"
+                        if pipelined_segment
+                        else "batched_segment"
+                    ),
+                    "kv_hole_recovery_group_size": 4,
+                }
+                if batched_segment or pipelined_segment
+                else None
+            ),
         )
     )
     # VllmConfig rejects Model Runner V2 on CPU-only test hosts because it
@@ -168,9 +177,7 @@ def _set_up_v2_sync_hole_recovery(
     scheduler.connector.take_events.return_value = ()
 
     initial_output = scheduler.schedule()
-    original_block_ids = scheduler.kv_cache_manager.get_block_ids(
-        request.request_id
-    )
+    original_block_ids = scheduler.kv_cache_manager.get_block_ids(request.request_id)
     failed_block_ids = {original_block_ids[0][1]}
     if alternating:
         failed_block_ids.add(original_block_ids[0][3])
@@ -198,8 +205,160 @@ def _set_up_v2_sync_hole_recovery(
                 loaded_ranges=loaded_ranges,
             )
         ]
+    if pipelined_segment:
+        worker_output.kv_connector_output.pipelined_recovery_registrations = [
+            KVPipelinedRecoveryRegistration(
+                request_id=request.request_id,
+                pipeline_id=request.request_id,
+                expected_range=(0, 5 * block_size),
+                first_failed_range=(block_size, 2 * block_size),
+                reserved_end=5 * block_size,
+            )
+        ]
     scheduler.update_from_output(initial_output, worker_output)
     return scheduler, request, original_block_ids
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_pipelined_recovery_commits_actual_completion_atomically(tmp_path):
+    scheduler, request, original_block_ids = _set_up_v2_sync_hole_recovery(
+        tmp_path,
+        alternating=True,
+        with_plan=False,
+        pipelined_segment=True,
+    )
+    block_size = scheduler.block_size
+
+    output = scheduler.schedule()
+    plan = output.ranged_prefill_plans[request.request_id]
+    assert plan.pipeline_id == request.request_id
+    assert plan.ranges == ((block_size, 2 * block_size),)
+    assert output.model_runner_reset_req_ids == {request.request_id}
+    assert output.scheduled_new_reqs[0].block_ids == original_block_ids
+    assert request.num_computed_tokens == block_size
+
+    worker_output = create_model_runner_output([request])
+    worker_output.sampled_token_ids = [[]]
+    worker_output.pipelined_prefill_completed = {
+        request.request_id: KVPipelinedRecoveryCompletion(
+            execution_id=plan.execution_id,
+            holes=[
+                (block_size, 2 * block_size),
+                (3 * block_size, 4 * block_size),
+            ],
+            loaded_ranges=[
+                (2 * block_size, 3 * block_size),
+                (4 * block_size, 5 * block_size),
+            ],
+            recoverable_end=5 * block_size,
+            recomputed_tokens=2 * block_size,
+            group_count=1,
+        )
+    }
+    scheduler.update_from_output(output, worker_output)
+
+    assert request.num_computed_tokens == 5 * block_size
+    assert request.request_id not in scheduler._kv_hole_recovery_plans
+    assert request.request_id not in scheduler._ranged_recovery_states
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_pipelined_recovery_rejects_stale_completion(tmp_path):
+    scheduler, request, _ = _set_up_v2_sync_hole_recovery(
+        tmp_path, with_plan=False, pipelined_segment=True
+    )
+    output = scheduler.schedule()
+    plan = output.ranged_prefill_plans[request.request_id]
+    worker_output = create_model_runner_output([request])
+    worker_output.sampled_token_ids = [[]]
+    worker_output.pipelined_prefill_completed = {
+        request.request_id: KVPipelinedRecoveryCompletion(
+            execution_id=plan.execution_id + 1,
+            recoverable_end=5 * scheduler.block_size,
+        )
+    }
+    with pytest.raises(RuntimeError, match="Stale pipelined recovery completion"):
+        scheduler.update_from_output(output, worker_output)
+
+
+def _set_up_v2_multi_ranged_recovery(
+    tmp_path,
+    *,
+    num_holes: int = 2,
+    max_num_batched_tokens: int | None = None,
+):
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}'
+    )
+    config_kwargs = {}
+    if max_num_batched_tokens is not None:
+        config_kwargs["max_num_batched_tokens"] = max_num_batched_tokens
+    scheduler = create_scheduler(
+        create_vllm_config(
+            model=str(tmp_path),
+            kv_load_failure_policy="recompute",
+            kv_connector_extra_config={
+                "kv_hole_recovery_execution": "batched_segment",
+                "kv_hole_recovery_group_size": 4,
+            },
+            **config_kwargs,
+        )
+    )
+    scheduler.use_v2_model_runner = True
+    block_size = scheduler.block_size
+    recoverable_blocks = 2 * num_holes + 1
+    requests = [
+        create_request(num_tokens=(recoverable_blocks + 1) * block_size)
+        for _ in range(2)
+    ]
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.connector = Mock()
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens(
+            {
+                request.request_id: recoverable_blocks * block_size
+                for request in requests
+            },
+            async_load=False,
+        )
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    initial_output = scheduler.schedule()
+    original_block_ids = {
+        request.request_id: scheduler.kv_cache_manager.get_block_ids(request.request_id)
+        for request in requests
+    }
+    invalid_block_ids = {
+        original_block_ids[request.request_id][0][hole_index]
+        for request in requests
+        for hole_index in range(1, 2 * num_holes, 2)
+    }
+    worker_output = create_model_runner_output(
+        requests, invalid_block_ids=invalid_block_ids
+    )
+    assert worker_output.kv_connector_output is not None
+    holes = [
+        (index * block_size, (index + 1) * block_size)
+        for index in range(1, 2 * num_holes, 2)
+    ]
+    loaded_ranges = [
+        ((index + 1) * block_size, (index + 2) * block_size)
+        for index in range(1, 2 * num_holes, 2)
+    ]
+    worker_output.kv_connector_output.hole_recovery_plans = [
+        KVHoleRecoveryPlan(
+            request_id=request.request_id,
+            recoverable_end=recoverable_blocks * block_size,
+            holes=list(holes),
+            loaded_ranges=list(loaded_ranges),
+        )
+        for request in requests
+    ]
+    scheduler.update_from_output(initial_output, worker_output)
+    return scheduler, requests, original_block_ids
 
 
 @pytest.mark.skip_global_cleanup
@@ -311,9 +470,7 @@ def test_hole_recovery_allows_output_only_after_suffix_advance(tmp_path):
 
 @pytest.mark.skip_global_cleanup
 def test_v2_alternating_recovery_resets_after_each_suffix_advance(tmp_path):
-    scheduler, request, _ = _set_up_v2_sync_hole_recovery(
-        tmp_path, alternating=True
-    )
+    scheduler, request, _ = _set_up_v2_sync_hole_recovery(tmp_path, alternating=True)
     block_size = scheduler.block_size
 
     first_hole = scheduler.schedule()
@@ -333,6 +490,244 @@ def test_v2_alternating_recovery_resets_after_each_suffix_advance(tmp_path):
     tail = scheduler.schedule()
     assert tail.model_runner_reset_req_ids == {request.request_id}
     assert tail.scheduled_new_reqs[0].num_computed_tokens == 5 * block_size
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_batched_segment_schedules_all_holes_atomically(tmp_path):
+    scheduler, request, original_block_ids = _set_up_v2_sync_hole_recovery(
+        tmp_path, alternating=True, batched_segment=True
+    )
+    block_size = scheduler.block_size
+
+    ranged_output = scheduler.schedule()
+    plan = ranged_output.ranged_prefill_plans[request.request_id]
+    assert plan.ranges == (
+        (block_size, 2 * block_size),
+        (3 * block_size, 4 * block_size),
+    )
+    assert plan.num_tokens == 2 * block_size
+    assert plan.block_ids == tuple(tuple(group) for group in original_block_ids)
+    assert plan.range_groups == (plan.ranges,)
+    assert ranged_output.num_scheduled_tokens[request.request_id] == 2 * block_size
+    assert request.num_computed_tokens == block_size
+    assert ranged_output.model_runner_reset_req_ids == {request.request_id}
+    assert ranged_output.scheduled_new_reqs[0].block_ids == original_block_ids
+
+    worker_output = create_model_runner_output([request])
+    worker_output.sampled_token_ids = [[]]
+    worker_output.ranged_prefill_completed = {request.request_id: plan.execution_id}
+    scheduler.update_from_output(ranged_output, worker_output)
+
+    assert request.num_computed_tokens == 5 * block_size
+    assert request.request_id not in scheduler._kv_hole_recovery_plans
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_batched_segment_rejects_stale_completion(tmp_path):
+    scheduler, request, _ = _set_up_v2_sync_hole_recovery(
+        tmp_path, alternating=True, batched_segment=True
+    )
+    ranged_output = scheduler.schedule()
+    plan = ranged_output.ranged_prefill_plans[request.request_id]
+    worker_output = create_model_runner_output([request])
+    worker_output.sampled_token_ids = [[]]
+    worker_output.ranged_prefill_completed = {request.request_id: plan.execution_id + 1}
+
+    with pytest.raises(RuntimeError, match="Stale ranged-prefill completion"):
+        scheduler.update_from_output(ranged_output, worker_output)
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_batched_segment_rejects_missing_multi_request_ack(tmp_path):
+    scheduler, requests, _ = _set_up_v2_multi_ranged_recovery(tmp_path)
+    ranged_output = scheduler.schedule()
+    first_request = requests[0]
+    worker_output = create_model_runner_output(requests)
+    worker_output.sampled_token_ids = [[], []]
+    worker_output.ranged_prefill_completed = {
+        first_request.request_id: ranged_output.ranged_prefill_plans[
+            first_request.request_id
+        ].execution_id
+    }
+
+    with pytest.raises(RuntimeError, match="acknowledgement mismatch"):
+        scheduler.update_from_output(ranged_output, worker_output)
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_batched_segment_worker_rejection_falls_back_sequential(tmp_path):
+    scheduler, request, _ = _set_up_v2_sync_hole_recovery(
+        tmp_path, alternating=True, batched_segment=True
+    )
+    block_size = scheduler.block_size
+    ranged_output = scheduler.schedule()
+    worker_output = create_model_runner_output([request])
+    worker_output.sampled_token_ids = [[]]
+    worker_output.ranged_prefill_rejected = {request.request_id: "unsupported"}
+    scheduler.update_from_output(ranged_output, worker_output)
+
+    sequential_output = scheduler.schedule()
+    assert request.request_id not in sequential_output.ranged_prefill_plans
+    assert sequential_output.num_scheduled_tokens[request.request_id] == block_size
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_batched_segment_budget_falls_back_sequential(tmp_path):
+    scheduler, request, _ = _set_up_v2_sync_hole_recovery(
+        tmp_path, alternating=True, batched_segment=True
+    )
+    block_size = scheduler.block_size
+    scheduler.max_num_scheduled_tokens = block_size
+
+    output = scheduler.schedule()
+
+    assert request.request_id not in output.ranged_prefill_plans
+    assert output.num_scheduled_tokens[request.request_id] == block_size
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_batched_segment_batches_two_requests_and_prioritizes_recovery(tmp_path):
+    scheduler, requests, original_block_ids = _set_up_v2_multi_ranged_recovery(tmp_path)
+    block_size = scheduler.block_size
+
+    # A higher-position normal request must not run while ranged recovery is ready.
+    normal_request = create_request(num_tokens=2 * block_size)
+    normal_request.status = RequestStatus.RUNNING
+    scheduler.running.insert(0, normal_request)
+
+    output = scheduler.schedule()
+    assert set(output.ranged_prefill_plans) == {
+        request.request_id for request in requests
+    }
+    assert normal_request.request_id not in output.num_scheduled_tokens
+    assert output.model_runner_reset_req_ids == {
+        request.request_id for request in requests
+    }
+    assert {request.req_id for request in output.scheduled_new_reqs} == {
+        request.request_id for request in requests
+    }
+    assert sum(output.num_scheduled_tokens.values()) == 4 * block_size
+    for request in requests:
+        plan = output.ranged_prefill_plans[request.request_id]
+        assert plan.is_final_slice
+        assert plan.group_start_index == 0
+        assert plan.group_end_index == plan.total_group_count == 1
+        rebuilt = next(
+            item
+            for item in output.scheduled_new_reqs
+            if item.req_id == request.request_id
+        )
+        assert rebuilt.block_ids == original_block_ids[request.request_id]
+
+    worker_output = create_model_runner_output(requests)
+    worker_output.sampled_token_ids = [[], []]
+    worker_output.ranged_prefill_completed = {
+        request_id: plan.execution_id
+        for request_id, plan in output.ranged_prefill_plans.items()
+    }
+    scheduler.update_from_output(output, worker_output)
+    assert all(
+        request.request_id not in scheduler._kv_hole_recovery_plans
+        for request in requests
+    )
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_batched_segment_fairly_slices_requests_over_budget(tmp_path):
+    # Eight 16-token holes/request become two 4-hole groups/request.  A
+    # 128-token step must select one group from each request, then finish both
+    # in a second step; neither request may commit after the partial slice.
+    scheduler, requests, _ = _set_up_v2_multi_ranged_recovery(
+        tmp_path, num_holes=8, max_num_batched_tokens=128
+    )
+    block_size = scheduler.block_size
+
+    first = scheduler.schedule()
+    assert set(first.ranged_prefill_plans) == {
+        request.request_id for request in requests
+    }
+    assert sum(first.num_scheduled_tokens.values()) == 8 * block_size
+    for request in requests:
+        plan = first.ranged_prefill_plans[request.request_id]
+        assert len(plan.ranges) == 4
+        assert plan.group_start_index == 0
+        assert plan.group_end_index == 1
+        assert plan.total_group_count == 2
+        assert not plan.is_final_slice
+
+    first_result = create_model_runner_output(requests)
+    first_result.sampled_token_ids = [[], []]
+    first_result.ranged_prefill_completed = {
+        request_id: plan.execution_id
+        for request_id, plan in first.ranged_prefill_plans.items()
+    }
+    scheduler.update_from_output(first, first_result)
+    assert all(request.num_computed_tokens == block_size for request in requests)
+
+    second = scheduler.schedule()
+    assert set(second.ranged_prefill_plans) == {
+        request.request_id for request in requests
+    }
+    for request in requests:
+        plan = second.ranged_prefill_plans[request.request_id]
+        assert len(plan.ranges) == 4
+        assert plan.group_start_index == 1
+        assert plan.group_end_index == plan.total_group_count == 2
+        assert plan.is_final_slice
+
+    second_result = create_model_runner_output(requests)
+    second_result.sampled_token_ids = [[], []]
+    second_result.ranged_prefill_completed = {
+        request_id: plan.execution_id
+        for request_id, plan in second.ranged_prefill_plans.items()
+    }
+    scheduler.update_from_output(second, second_result)
+    assert all(request.num_computed_tokens == 17 * block_size for request in requests)
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_batched_segment_splits_one_large_hole_on_block_boundaries(tmp_path):
+    scheduler, requests, _ = _set_up_v2_multi_ranged_recovery(
+        tmp_path, max_num_batched_tokens=64
+    )
+    block_size = scheduler.block_size
+    plan = KVHoleRecoveryPlan(
+        request_id=requests[0].request_id,
+        recoverable_end=12 * block_size,
+        holes=[(block_size, 11 * block_size)],
+        loaded_ranges=[(11 * block_size, 12 * block_size)],
+    )
+
+    groups = scheduler._normalize_ranged_recovery_groups(plan)
+
+    assert groups == (
+        ((block_size, 5 * block_size),),
+        ((5 * block_size, 9 * block_size),),
+        ((9 * block_size, 11 * block_size),),
+    )
+    assert all(
+        start % block_size == end % block_size == 0
+        for group in groups
+        for start, end in group
+    )
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_batched_segment_finish_cleans_ready_and_progress_state(tmp_path):
+    scheduler, requests, _ = _set_up_v2_multi_ranged_recovery(tmp_path)
+    request = requests[0]
+    request_id = request.request_id
+    assert request_id in scheduler._ranged_recovery_ready_set
+    assert request_id in scheduler._ranged_recovery_states
+
+    scheduler.finish_requests(request_id, RequestStatus.FINISHED_ABORTED)
+    scheduler._prune_ranged_recovery_ready()
+
+    assert request_id not in scheduler._ranged_recovery_ready_set
+    assert request_id not in scheduler._ranged_recovery_states
+    assert request_id not in scheduler._ranged_recovery_ready
+    assert request_id not in scheduler._kv_hole_recovery_plans
+    assert request_id not in scheduler._model_runner_reset_req_ids
 
 
 @pytest.fixture

@@ -24,6 +24,7 @@
 """Inference-only Qwen3 model compatible with HuggingFace weights."""
 
 from collections.abc import Iterable
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -60,6 +61,58 @@ from .qwen2 import Qwen2Model
 from .utils import AutoWeightsLoader, PPMissingLayer, extract_layer_index, maybe_prefix
 
 logger = init_logger(__name__)
+
+
+def _run_ranged_paged_attention(
+    impl: Any,
+    attn_layer: Any,
+    q: torch.Tensor,
+    attn_metadata: Any,
+    slot_mapping: torch.Tensor,
+    output: torch.Tensor,
+    group_size: int,
+    force_grouped: bool,
+) -> None:
+    if not force_grouped:
+        impl.forward(
+            attn_layer,
+            q,
+            None,
+            None,
+            attn_layer.kv_cache,
+            attn_metadata,
+            output,
+        )
+        return
+
+    query_locs = attn_metadata.query_start_loc
+    num_segments = attn_metadata.seq_lens.shape[0]
+    for segment_start in range(0, num_segments, group_size):
+        segment_end = min(segment_start + group_size, num_segments)
+        token_start = int(query_locs[segment_start].item())
+        token_end = int(query_locs[segment_end].item())
+        group_locs = query_locs[segment_start : segment_end + 1] - token_start
+        group_metadata = replace(
+            attn_metadata,
+            num_actual_tokens=token_end - token_start,
+            max_query_len=int((group_locs[1:] - group_locs[:-1]).max().item()),
+            query_start_loc=group_locs,
+            max_seq_len=int(
+                attn_metadata.seq_lens[segment_start:segment_end].max().item()
+            ),
+            seq_lens=attn_metadata.seq_lens[segment_start:segment_end],
+            block_table=attn_metadata.block_table[segment_start:segment_end],
+            slot_mapping=slot_mapping[token_start:token_end],
+        )
+        impl.forward(
+            attn_layer,
+            q[token_start:token_end],
+            None,
+            None,
+            attn_layer.kv_cache,
+            group_metadata,
+            output[token_start:token_end],
+        )
 
 
 class Qwen3Attention(nn.Module):
@@ -169,6 +222,75 @@ class Qwen3Attention(nn.Module):
         output, _ = self.o_proj(attn_output)
         return output
 
+    def forward_ranged(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attn_metadata: Any,
+        slot_mapping: torch.Tensor,
+        group_size: int,
+        force_grouped: bool = False,
+        profile_events: dict[str, list[tuple[torch.cuda.Event, torch.cuda.Event]]]
+        | None = None,
+    ) -> torch.Tensor:
+        """QKV once, explicit KV scatter, then paged varlen attention."""
+        events = None
+        if profile_events is not None:
+            events = {
+                name: (
+                    torch.cuda.Event(enable_timing=True),
+                    torch.cuda.Event(enable_timing=True),
+                )
+                for name in ("qkv", "kv_scatter", "attention", "output_mlp")
+            }
+            events["qkv"][0].record()
+        qkv, _ = self.qkv_proj(hidden_states)
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q = self.q_norm(q.view(-1, self.num_heads, self.head_dim)).view(q.shape)
+        k = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim)).view(k.shape)
+        q, k = self.rotary_emb(positions, q, k)
+
+        attn_layer = self.attn
+        impl = attn_layer.impl
+        if impl.__class__.__name__ != "FlashAttentionImpl":
+            raise NotImplementedError("ranged prefill requires FlashAttention")
+        q = q.view(-1, self.num_heads, self.head_dim)
+        k = k.view(-1, self.num_kv_heads, self.head_dim)
+        v = v.view(-1, self.num_kv_heads, self.head_dim)
+        if events is not None:
+            events["qkv"][1].record()
+            events["kv_scatter"][0].record()
+        impl.do_kv_cache_update(attn_layer, k, v, attn_layer.kv_cache, slot_mapping)
+        kv_scatter_done = torch.cuda.Event()
+        kv_scatter_done.record()
+        torch.cuda.current_stream().wait_event(kv_scatter_done)
+        if events is not None:
+            events["kv_scatter"][1].record()
+            events["attention"][0].record()
+
+        output = torch.empty_like(q)
+        _run_ranged_paged_attention(
+            impl,
+            attn_layer,
+            q,
+            attn_metadata,
+            slot_mapping,
+            output,
+            group_size,
+            force_grouped,
+        )
+        if events is not None:
+            events["attention"][1].record()
+            events["output_mlp"][0].record()
+        projected, _ = self.o_proj(output.flatten(1))
+        if events is not None:
+            # The decoder layer records this end event again after its MLP,
+            # extending the interval to cover output projection + MLP.
+            events["output_mlp"][1].record()
+            for name, pair in events.items():
+                profile_events[name].append(pair)
+        return projected
+
 
 class Qwen3DecoderLayer(nn.Module):
     def __init__(
@@ -245,6 +367,38 @@ class Qwen3DecoderLayer(nn.Module):
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
 
+    def forward_ranged(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        attn_metadata: Any,
+        slot_mapping: torch.Tensor,
+        group_size: int,
+        force_grouped: bool = False,
+        profile_events: dict[str, list[tuple[torch.cuda.Event, torch.cuda.Event]]]
+        | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        hidden_states = self.self_attn.forward_ranged(
+            positions,
+            hidden_states,
+            attn_metadata,
+            slot_mapping,
+            group_size,
+            force_grouped,
+            profile_events,
+        )
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        hidden_states = self.mlp(hidden_states)
+        if profile_events is not None:
+            profile_events["output_mlp"][-1][1].record()
+        return hidden_states, residual
+
 
 ALL_DECODER_LAYER_TYPES = {
     "attention": Qwen3DecoderLayer,
@@ -266,6 +420,44 @@ class Qwen3Model(Qwen2Model):
         super().__init__(
             vllm_config=vllm_config, prefix=prefix, decoder_layer_type=Qwen3DecoderLayer
         )
+
+    def forward_ranged(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        attn_metadata: Any,
+        slot_mapping: torch.Tensor,
+        group_size: int,
+        force_grouped: bool = False,
+        profile_events: dict[str, list[tuple[torch.cuda.Event, torch.cuda.Event]]]
+        | None = None,
+    ) -> torch.Tensor:
+        if not get_pp_group().is_first_rank or not get_pp_group().is_last_rank:
+            raise NotImplementedError("ranged prefill requires PP=1")
+        hidden_states = self.embed_input_ids(input_ids)
+        residual = None
+        for layer in self.layers[self.start_layer : self.end_layer]:
+            hidden_states, residual = layer.forward_ranged(
+                positions,
+                hidden_states,
+                residual,
+                attn_metadata,
+                slot_mapping,
+                group_size,
+                force_grouped,
+                profile_events,
+            )
+        hidden_states, _ = self.norm(hidden_states, residual)
+        return hidden_states
+
+    def ranged_prefill_support_error(self) -> str | None:
+        for layer in self.layers[self.start_layer : self.end_layer]:
+            if not isinstance(layer, Qwen3DecoderLayer):
+                return f"unsupported decoder layer {type(layer).__name__}"
+            impl = layer.self_attn.attn.impl
+            if impl.__class__.__name__ != "FlashAttentionImpl":
+                return f"unsupported attention backend {type(impl).__name__}"
+        return None
 
 
 class Qwen3ForCausalLM(
@@ -326,6 +518,12 @@ class Qwen3ForCausalLM(
             input_ids, positions, intermediate_tensors, inputs_embeds
         )
         return hidden_states
+
+    def forward_ranged(self, **kwargs: Any) -> torch.Tensor:
+        return self.model.forward_ranged(**kwargs)
+
+    def ranged_prefill_support_error(self) -> str | None:
+        return self.model.ranged_prefill_support_error()
 
     def compute_logits(
         self,

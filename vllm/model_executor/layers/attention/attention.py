@@ -534,6 +534,51 @@ class Attention(nn.Module, AttentionLayerBase):
             key = key.view(-1, self.num_kv_heads, self.head_size)
         if value is not None:
             value = value.view(-1, self.num_kv_heads, self.head_size_v)
+
+        # Ranged KV recovery uses the ordinary model forward with a specialized
+        # attention context.  Execute KV scatter and paged attention directly
+        # in eager mode so every decoder model can reuse its existing
+        # QKV/norm/MLP implementation without paying two opaque custom-op
+        # dispatches per layer.  Normal requests never install this marker and
+        # continue through the unchanged path below.
+        forward_context = get_forward_context()
+        ranged_recovery = forward_context.additional_kwargs.get(
+            "kv_hole_ranged_recovery"
+        )
+        if ranged_recovery is not None:
+            assert key is not None and value is not None
+            attn_metadata_raw = forward_context.attn_metadata
+            assert isinstance(attn_metadata_raw, dict)
+            attn_metadata = attn_metadata_raw[self.layer_name]
+            slot_mapping = forward_context.slot_mapping
+            assert isinstance(slot_mapping, dict)
+            layer_slot_mapping = slot_mapping[self.layer_name]
+            assert hasattr(self.impl, "do_kv_cache_update")
+            self.impl.do_kv_cache_update(
+                self,
+                key,
+                value,
+                self.kv_cache,
+                layer_slot_mapping,
+            )
+            kv_scatter_done = torch.cuda.Event()
+            kv_scatter_done.record()
+            torch.cuda.current_stream().wait_event(kv_scatter_done)
+            if ranged_recovery["force_grouped"]:
+                raise NotImplementedError(
+                    "generic grouped ranged attention is not implemented"
+                )
+            self.impl.forward(
+                self,
+                query,
+                None,
+                None,
+                self.kv_cache,
+                attn_metadata,
+                output=output,
+            )
+            return output.view(-1, hidden_size)
+
         kv_cache_dummy_dep = None
         if self.use_direct_call:
             # Skip this if sharing KV cache with an earlier attention layer.

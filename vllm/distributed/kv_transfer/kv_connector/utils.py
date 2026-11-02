@@ -22,7 +22,13 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import (
+    KVConnectorOutput,
+    KVHoleRecoveryPlan,
+    KVPipelinedRecoveryRegistration,
+    KVRangeLoadReport,
+    ModelRunnerOutput,
+)
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
@@ -96,6 +102,8 @@ class KVOutputAggregator:
         combined_kv_cache_events = None
         invalid_block_ids = set[int]()
         hole_recovery_plans = []
+        range_load_reports: list[KVRangeLoadReport] = []
+        pipeline_registrations: list[KVPipelinedRecoveryRegistration] = []
         for model_runner_output in outputs:
             assert model_runner_output is not None
             kv_output = model_runner_output.kv_connector_output
@@ -159,6 +167,10 @@ class KVOutputAggregator:
 
             invalid_block_ids |= kv_output.invalid_block_ids
             hole_recovery_plans.extend(kv_output.hole_recovery_plans)
+            range_load_reports.extend(kv_output.range_load_reports)
+            pipeline_registrations.extend(
+                kv_output.pipelined_recovery_registrations
+            )
             self._failed_recving_pending |= kv_output.failed_recving
 
         failed_recving = self._failed_recving_pending & finished_recving
@@ -168,6 +180,24 @@ class KVOutputAggregator:
         output = outputs[output_rank]
 
         assert output is not None
+        pipeline_completions = [
+            getattr(model_runner_output, "pipelined_prefill_completed", {})
+            for model_runner_output in outputs
+            if model_runner_output is not None
+        ]
+        if pipeline_completions and any(
+            completion != pipeline_completions[0]
+            for completion in pipeline_completions[1:]
+        ):
+            raise RuntimeError(
+                "TP ranks returned inconsistent pipelined recovery completions"
+            )
+        canonical_plans = self._canonicalize_hole_plans(
+            hole_recovery_plans, range_load_reports
+        )
+        canonical_registrations = self._canonicalize_pipeline_registrations(
+            pipeline_registrations
+        )
         output.kv_connector_output = KVConnectorOutput(
             finished_sending=finished_sending or None,
             finished_recving=finished_recving or None,
@@ -176,11 +206,123 @@ class KVOutputAggregator:
             kv_connector_worker_meta=aggregated_kv_connector_worker_meta or None,
             invalid_block_ids=invalid_block_ids,
             failed_recving=failed_recving,
-            hole_recovery_plans=hole_recovery_plans,
+            hole_recovery_plans=canonical_plans,
+            range_load_reports=range_load_reports,
+            pipelined_recovery_registrations=canonical_registrations,
             expected_finished_count=self._expected_finished_count,
         )
 
         return output
+
+    @staticmethod
+    def _canonicalize_pipeline_registrations(
+        registrations: list[KVPipelinedRecoveryRegistration],
+    ) -> list[KVPipelinedRecoveryRegistration]:
+        """Merge TP-local provisional failures conservatively by request."""
+        by_req: dict[str, list[KVPipelinedRecoveryRegistration]] = {}
+        for registration in registrations:
+            by_req.setdefault(registration.request_id, []).append(registration)
+        result: list[KVPipelinedRecoveryRegistration] = []
+        for request_id, req_regs in sorted(by_req.items()):
+            expected_start = max(r.expected_range[0] for r in req_regs)
+            expected_end = min(r.expected_range[1] for r in req_regs)
+            first_failed_start = min(r.first_failed_range[0] for r in req_regs)
+            if expected_end <= expected_start or first_failed_start >= expected_end:
+                continue
+            first_failed_end = min(
+                expected_end,
+                max(
+                    r.first_failed_range[1]
+                    for r in req_regs
+                    if r.first_failed_range[0] == first_failed_start
+                ),
+            )
+            result.append(
+                KVPipelinedRecoveryRegistration(
+                    request_id=request_id,
+                    pipeline_id=req_regs[0].pipeline_id,
+                    expected_range=(expected_start, expected_end),
+                    first_failed_range=(first_failed_start, first_failed_end),
+                    reserved_end=min(r.reserved_end for r in req_regs),
+                )
+            )
+        return result
+
+    @staticmethod
+    def _canonicalize_hole_plans(
+        plans: list[KVHoleRecoveryPlan], reports: list[KVRangeLoadReport]
+    ) -> list[KVHoleRecoveryPlan]:
+        """Merge TP-local load results into one conservative plan/request."""
+        reports_by_req: dict[str, list[KVRangeLoadReport]] = {}
+        for report in reports:
+            reports_by_req.setdefault(report.request_id, []).append(report)
+
+        plans_by_req: dict[str, list[KVHoleRecoveryPlan]] = {}
+        for plan in plans:
+            plans_by_req.setdefault(plan.request_id, []).append(plan)
+
+        request_ids = set(plans_by_req) | set(reports_by_req)
+        canonical: list[KVHoleRecoveryPlan] = []
+        for request_id in sorted(request_ids):
+            req_reports = reports_by_req.get(request_id, [])
+            if req_reports:
+                expected_start = max(r.expected_range[0] for r in req_reports)
+                expected_end = min(r.expected_range[1] for r in req_reports)
+                if expected_end <= expected_start:
+                    continue
+                boundaries = {expected_start, expected_end}
+                for report in req_reports:
+                    for start, end in report.loaded_ranges + report.failed_ranges:
+                        boundaries.update(
+                            (max(start, expected_start), min(end, expected_end))
+                        )
+                points = sorted(
+                    p for p in boundaries if expected_start <= p <= expected_end
+                )
+                loaded: list[tuple[int, int]] = []
+                failed: list[tuple[int, int]] = []
+                for start, end in zip(points, points[1:]):
+                    if start == end:
+                        continue
+                    loaded_on_all = all(
+                        any(a <= start and end <= b for a, b in report.loaded_ranges)
+                        for report in req_reports
+                    )
+                    target = loaded if loaded_on_all else failed
+                    if target and target[-1][1] == start:
+                        target[-1] = (target[-1][0], end)
+                    else:
+                        target.append((start, end))
+                suffix_loaded = [r for r in loaded if failed and r[0] >= failed[0][1]]
+                if failed and suffix_loaded:
+                    recoverable_end = suffix_loaded[-1][1]
+                    canonical.append(
+                        KVHoleRecoveryPlan(
+                            request_id=request_id,
+                            recoverable_end=recoverable_end,
+                            holes=[r for r in failed if r[0] < recoverable_end],
+                            loaded_ranges=[
+                                r for r in suffix_loaded if r[0] < recoverable_end
+                            ],
+                        )
+                    )
+                continue
+
+            # Backward compatibility for connectors that only emit plans.
+            req_plans = plans_by_req[request_id]
+            holes = sorted({r for p in req_plans for r in p.holes})
+            loaded_sets = [set(p.loaded_ranges) for p in req_plans]
+            loaded = sorted(set.intersection(*loaded_sets)) if loaded_sets else []
+            if holes and loaded:
+                canonical.append(
+                    KVHoleRecoveryPlan(
+                        request_id=request_id,
+                        recoverable_end=min(p.recoverable_end for p in req_plans),
+                        holes=holes,
+                        loaded_ranges=loaded,
+                    )
+                )
+        return canonical
 
 
 def _make_src_and_dst_indices(

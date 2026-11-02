@@ -5,7 +5,7 @@ import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
@@ -44,6 +44,7 @@ from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
     KVConnectorBlockState,
+    KVRangedPrefillPlan,
     NewRequestData,
     ScheduledEncoderInputStats,
     SchedulerOutput,
@@ -71,6 +72,7 @@ from vllm.v1.outputs import (
     DraftTokenIds,
     KVConnectorOutput,
     KVHoleRecoveryPlan,
+    KVPipelinedRecoveryRegistration,
     ModelRunnerOutput,
 )
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
@@ -80,6 +82,18 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class _KVRangedRecoveryState:
+    """Scheduler-owned progress for a sliced ranged recovery request."""
+
+    groups: tuple[tuple[tuple[int, int], ...], ...]
+    recoverable_end: int
+    next_group_index: int = 0
+    in_flight_execution_id: int | None = None
+    pipeline_id: str | None = None
+    first_hole_start: int = 0
 
 
 class Scheduler(SchedulerInterface):
@@ -229,6 +243,33 @@ class Scheduler(SchedulerInterface):
         self._kv_hole_recovery_plans: dict[str, KVHoleRecoveryPlan] = {}
         self._model_runner_reset_req_ids: set[str] = set()
         self._kv_hole_recovery_completed_at: dict[str, float] = {}
+        self._ranged_recovery_disabled_req_ids: set[str] = set()
+        self._ranged_recovery_execution_id = 0
+        self._ranged_recovery_states: dict[str, _KVRangedRecoveryState] = {}
+        self._ranged_recovery_ready: deque[str] = deque()
+        self._ranged_recovery_ready_set: set[str] = set()
+        self._ranged_recovery_enabled = False
+        self._pipelined_recovery_enabled = False
+        self._ranged_recovery_group_size = 4
+        if kv_transfer_config is not None:
+            recovery_execution = kv_transfer_config.get_from_extra_config(
+                "kv_hole_recovery_execution", "sequential"
+            )
+            self._ranged_recovery_enabled = recovery_execution in (
+                "batched_segment",
+                "pipelined_segment",
+            )
+            self._pipelined_recovery_enabled = (
+                recovery_execution == "pipelined_segment"
+            )
+            self._ranged_recovery_group_size = max(
+                1,
+                int(
+                    kv_transfer_config.get_from_extra_config(
+                        "kv_hole_recovery_group_size", 4
+                    )
+                ),
+            )
 
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
@@ -334,6 +375,12 @@ class Scheduler(SchedulerInterface):
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
         self._kv_hole_profile_enabled = os.getenv("KV_HOLE_PROFILE") == "1"
+        # Ordinary decode profiling is deliberately separate from recovery
+        # profiling. It emits one record per decode iteration and enables
+        # worker-side CUDA events, so it must remain opt-in for benchmarks.
+        self._kv_hole_decode_profile_enabled = (
+            os.getenv("KV_HOLE_PROFILE_DECODE") == "1"
+        )
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -568,6 +615,191 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    def _normalize_ranged_recovery_groups(
+        self, plan: KVHoleRecoveryPlan
+    ) -> tuple[tuple[tuple[int, int], ...], ...] | None:
+        """Validate and split holes into stable, budget-bounded groups."""
+        group_budget = min(
+            self.max_num_scheduled_tokens,
+            self.scheduler_config.max_num_batched_tokens,
+        )
+        aligned_budget = group_budget // self.block_size * self.block_size
+        if aligned_budget < self.block_size:
+            return None
+
+        segments: list[tuple[int, int]] = []
+        previous_end = -1
+        for start, end in sorted(plan.holes):
+            if (
+                start < 0
+                or start >= end
+                or start % self.block_size
+                or end % self.block_size
+                or start < previous_end
+                or end > plan.recoverable_end
+            ):
+                return None
+            cursor = start
+            while cursor < end:
+                segment_end = min(end, cursor + aligned_budget)
+                segments.append((cursor, segment_end))
+                cursor = segment_end
+            previous_end = end
+        if not segments:
+            return None
+
+        groups: list[tuple[tuple[int, int], ...]] = []
+        current: list[tuple[int, int]] = []
+        current_tokens = 0
+        for segment in segments:
+            segment_tokens = segment[1] - segment[0]
+            if current and (
+                len(current) >= self._ranged_recovery_group_size
+                or current_tokens + segment_tokens > aligned_budget
+            ):
+                groups.append(tuple(current))
+                current = []
+                current_tokens = 0
+            current.append(segment)
+            current_tokens += segment_tokens
+        if current:
+            groups.append(tuple(current))
+        return tuple(groups)
+
+    def _discard_ranged_recovery_state(self, request_id: str) -> None:
+        self._ranged_recovery_states.pop(request_id, None)
+        self._ranged_recovery_ready_set.discard(request_id)
+
+    def _prune_ranged_recovery_ready(self) -> None:
+        if not self._ranged_recovery_ready:
+            return
+        kept: deque[str] = deque()
+        seen: set[str] = set()
+        for request_id in self._ranged_recovery_ready:
+            state = self._ranged_recovery_states.get(request_id)
+            request = self.requests.get(request_id)
+            if (
+                request_id in self._ranged_recovery_ready_set
+                and request_id not in seen
+                and state is not None
+                and state.next_group_index < len(state.groups)
+                and request is not None
+                and request.status == RequestStatus.RUNNING
+            ):
+                kept.append(request_id)
+                seen.add(request_id)
+        self._ranged_recovery_ready = kept
+        self._ranged_recovery_ready_set = seen
+
+    def _select_ranged_recovery_plans(
+        self, token_budget: int, input_budget: int
+    ) -> dict[str, KVRangedPrefillPlan]:
+        """Round-robin pack whole recovery groups into one isolated step."""
+        self._prune_ranged_recovery_ready()
+        remaining = min(token_budget, input_budget)
+        selected: dict[str, list[tuple[tuple[int, int], ...]]] = {}
+        selected_starts: dict[str, int] = {}
+        if remaining <= 0 or not self._ranged_recovery_ready:
+            return {}
+
+        # Streaming range loaders are worker-owned and discover the remaining
+        # holes while this transaction is executing.  Keep the first version
+        # single-request and atomic; ordinary batched ranged requests continue
+        # to use the fair packer below.
+        for request_id in self._ranged_recovery_ready:
+            state = self._ranged_recovery_states[request_id]
+            if state.pipeline_id is None or state.in_flight_execution_id is not None:
+                continue
+            self._ranged_recovery_execution_id += 1
+            execution_id = self._ranged_recovery_execution_id
+            state.in_flight_execution_id = execution_id
+            first_group = state.groups[0]
+            reserved_tokens = min(
+                remaining, state.recoverable_end - state.first_hole_start
+            )
+            return {
+                request_id: KVRangedPrefillPlan(
+                    request_id=request_id,
+                    execution_id=execution_id,
+                    ranges=tuple(first_group),
+                    recoverable_end=state.recoverable_end,
+                    group_size=self._ranged_recovery_group_size,
+                    block_ids=tuple(
+                        tuple(group)
+                        for group in self.kv_cache_manager.get_block_ids(request_id)
+                    ),
+                    pipeline_id=state.pipeline_id,
+                    reserved_num_tokens=reserved_tokens,
+                )
+            }
+
+        # Runtime budgets are normally immutable, but fail closed if a caller
+        # shrinks them after registration and an already-normalized group no
+        # longer fits.  This avoids an empty recovery barrier deadlock.
+        oversized: list[str] = []
+        for request_id in self._ranged_recovery_ready:
+            state = self._ranged_recovery_states[request_id]
+            group = state.groups[state.next_group_index]
+            if sum(end - start for start, end in group) > remaining:
+                oversized.append(request_id)
+        for request_id in oversized:
+            self._ranged_recovery_disabled_req_ids.add(request_id)
+            self._discard_ranged_recovery_state(request_id)
+        if oversized:
+            self._prune_ranged_recovery_ready()
+        if not self._ranged_recovery_ready:
+            return {}
+
+        no_progress = 0
+        while remaining > 0 and self._ranged_recovery_ready:
+            request_id = self._ranged_recovery_ready.popleft()
+            self._ranged_recovery_ready.append(request_id)
+            state = self._ranged_recovery_states[request_id]
+            selected_count = len(selected.get(request_id, ()))
+            group_index = state.next_group_index + selected_count
+            if state.in_flight_execution_id is not None or group_index >= len(
+                state.groups
+            ):
+                no_progress += 1
+            else:
+                group = state.groups[group_index]
+                group_tokens = sum(end - start for start, end in group)
+                if group_tokens <= remaining:
+                    selected_starts.setdefault(request_id, state.next_group_index)
+                    selected.setdefault(request_id, []).append(group)
+                    remaining -= group_tokens
+                    no_progress = 0
+                else:
+                    no_progress += 1
+            if no_progress >= len(self._ranged_recovery_ready):
+                break
+
+        plans: dict[str, KVRangedPrefillPlan] = {}
+        for request_id, groups in selected.items():
+            state = self._ranged_recovery_states[request_id]
+            group_start = selected_starts[request_id]
+            group_end = group_start + len(groups)
+            self._ranged_recovery_execution_id += 1
+            execution_id = self._ranged_recovery_execution_id
+            state.in_flight_execution_id = execution_id
+            plans[request_id] = KVRangedPrefillPlan(
+                request_id=request_id,
+                execution_id=execution_id,
+                ranges=tuple(value for group in groups for value in group),
+                recoverable_end=state.recoverable_end,
+                group_size=self._ranged_recovery_group_size,
+                block_ids=tuple(
+                    tuple(group)
+                    for group in self.kv_cache_manager.get_block_ids(request_id)
+                ),
+                group_start_index=group_start,
+                group_end_index=group_end,
+                total_group_count=len(state.groups),
+                is_final_slice=group_end == len(state.groups),
+                range_groups_override=tuple(groups),
+            )
+        return plans
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -607,11 +839,72 @@ class Scheduler(SchedulerInterface):
         has_sync_kv_loads = False
         profile_recovery_requests: dict[str, dict[str, int]] = {}
         profile_recovery_control_ns = 0
+        ranged_prefill_plans: dict[str, KVRangedPrefillPlan] = {}
 
         # For logging.
         scheduled_timestamp = time.monotonic()
 
         self.kv_cache_manager.new_step_starts()
+
+        # Ranged recovery is a strict barrier: drain all currently ready
+        # recovery work before admitting ordinary prefill/decode.  Packing is
+        # round-robin at the stable range-group granularity so a long request
+        # cannot monopolize an 8192-token step.
+        self._prune_ranged_recovery_ready()
+        recovery_barrier_active = bool(self._ranged_recovery_ready)
+        if recovery_barrier_active and token_budget > 0 and input_budget > 0:
+            ranged_prefill_plans = self._select_ranged_recovery_plans(
+                token_budget, input_budget - draft_slots
+            )
+            for request_id, ranged_plan in list(ranged_prefill_plans.items()):
+                request = self.requests.get(request_id)
+                if request is None or request.status != RequestStatus.RUNNING:
+                    state = self._ranged_recovery_states.get(request_id)
+                    if state is not None:
+                        state.in_flight_execution_id = None
+                    self._discard_ranged_recovery_state(request_id)
+                    ranged_prefill_plans.pop(request_id)
+                    continue
+                num_new_tokens = ranged_plan.num_tokens
+                with record_function_or_nullcontext("schedule: allocate_slots"):
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_new_tokens,
+                        num_lookahead_tokens=self.num_lookahead_tokens,
+                    )
+                if new_blocks is None:
+                    # Ranged recovery writes only into the request's existing
+                    # prompt blocks.  If the cache manager cannot represent
+                    # that transaction, retry through the proven sequential
+                    # path on the next scheduler step.
+                    self._ranged_recovery_disabled_req_ids.add(request_id)
+                    self._discard_ranged_recovery_state(request_id)
+                    ranged_prefill_plans.pop(request_id)
+                    continue
+
+                recovery_plan = self._kv_hole_recovery_plans[request_id]
+                first_start, first_end = ranged_plan.ranges[0]
+                profile_recovery_requests[request_id] = {
+                    "computed_before": request.num_computed_tokens,
+                    "computed_start": request.num_computed_tokens,
+                    "computed_end": request.num_computed_tokens,
+                    "hole_start": first_start,
+                    "hole_end": first_end,
+                    "advanced_suffix_tokens": 0,
+                    "scheduled_tokens": num_new_tokens,
+                }
+                scheduled_running_reqs.append(request)
+                prefill_scheduled |= request.is_prefill_chunk
+                req_to_new_blocks[request_id] = new_blocks
+                num_scheduled_tokens[request_id] = num_new_tokens
+                token_budget -= num_new_tokens
+                input_budget -= num_new_tokens + draft_slots
+                assert recovery_plan.recoverable_end == ranged_plan.recoverable_end
+            # Allocation failures or a runtime budget shrink can remove the
+            # last ready ranged request.  In that case immediately let the
+            # request use sequential recovery rather than emit an empty step.
+            self._prune_ranged_recovery_ready()
+            recovery_barrier_active = bool(self._ranged_recovery_ready)
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
@@ -621,7 +914,11 @@ class Scheduler(SchedulerInterface):
 
         # First, schedule the RUNNING requests.
         req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
+        while (
+            not recovery_barrier_active
+            and req_index < len(self.running)
+            and token_budget > 0
+        ):
             request = self.running[req_index]
             recovery_profile: dict[str, int] | None = None
             if input_budget <= draft_slots:
@@ -667,6 +964,15 @@ class Scheduler(SchedulerInterface):
                 continue
 
             recovery_plan = self._kv_hole_recovery_plans.get(request.request_id)
+            use_ranged_recovery = (
+                recovery_plan is not None
+                and self._ranged_recovery_enabled
+                and request.request_id not in self._ranged_recovery_disabled_req_ids
+                and request.request_id in self._ranged_recovery_states
+            )
+            if use_ranged_recovery and num_scheduled_tokens:
+                # Ranged recovery is an atomic, isolated transaction.
+                break
             if recovery_plan is not None:
                 recovery_profile = {
                     "computed_before": request.num_computed_tokens,
@@ -689,31 +995,78 @@ class Scheduler(SchedulerInterface):
                 else 0
             )
             computed_before_advance = request.num_computed_tokens
-            self._advance_kv_hole_recovery(request, request.num_computed_tokens)
+            if not use_ranged_recovery:
+                self._advance_kv_hole_recovery(request, request.num_computed_tokens)
             if recovery_profile is not None:
                 recovery_profile["computed_start"] = request.num_computed_tokens
                 recovery_profile["advanced_suffix_tokens"] = (
                     request.num_computed_tokens - computed_before_advance
                 )
-            num_new_tokens = (
-                request.num_tokens_with_spec
-                + request.num_output_placeholders
-                - request.num_computed_tokens
-            )
-            num_new_tokens = self._cap_kv_hole_recovery_tokens(
-                request.request_id,
-                request.num_computed_tokens,
-                num_new_tokens,
-            )
+            if use_ranged_recovery:
+                assert recovery_plan is not None
+                ranges = tuple(
+                    (start, end)
+                    for start, end in recovery_plan.holes
+                    if end > request.num_computed_tokens
+                )
+                ranged_tokens = sum(end - start for start, end in ranges)
+                if (
+                    not ranges
+                    or ranged_tokens > self.max_num_scheduled_tokens
+                    or ranged_tokens > self.scheduler_config.max_num_batched_tokens
+                ):
+                    self._ranged_recovery_disabled_req_ids.add(request.request_id)
+                    use_ranged_recovery = False
+                    self._advance_kv_hole_recovery(request, request.num_computed_tokens)
+                else:
+                    self._ranged_recovery_execution_id += 1
+                    ranged_plan = KVRangedPrefillPlan(
+                        request_id=request.request_id,
+                        execution_id=self._ranged_recovery_execution_id,
+                        ranges=ranges,
+                        recoverable_end=recovery_plan.recoverable_end,
+                        group_size=self._ranged_recovery_group_size,
+                        block_ids=tuple(
+                            tuple(group)
+                            for group in self.kv_cache_manager.get_block_ids(
+                                request.request_id
+                            )
+                        ),
+                    )
+                    ranged_prefill_plans[request.request_id] = ranged_plan
+                    num_new_tokens = ranged_tokens
+
+            if not use_ranged_recovery:
+                num_new_tokens = (
+                    request.num_tokens_with_spec
+                    + request.num_output_placeholders
+                    - request.num_computed_tokens
+                )
+                num_new_tokens = self._cap_kv_hole_recovery_tokens(
+                    request.request_id,
+                    request.num_computed_tokens,
+                    num_new_tokens,
+                )
             if recovery_control_start:
                 profile_recovery_control_ns += (
                     time.perf_counter_ns() - recovery_control_start
                 )
-            if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
+            if (
+                not use_ranged_recovery
+                and 0
+                < self.scheduler_config.long_prefill_token_threshold
+                < num_new_tokens
+            ):
                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
+            if use_ranged_recovery and request.request_id in ranged_prefill_plans:
+                expected = ranged_prefill_plans[request.request_id].num_tokens
+                if num_new_tokens != expected:
+                    ranged_prefill_plans.pop(request.request_id)
+                    req_index += 1
+                    continue
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -847,6 +1200,7 @@ class Scheduler(SchedulerInterface):
 
             if new_blocks is None:
                 # Cannot schedule this request.
+                ranged_prefill_plans.pop(request.request_id, None)
                 break
 
             if recovery_profile is not None:
@@ -865,6 +1219,9 @@ class Scheduler(SchedulerInterface):
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
             req_index += 1
+            if use_ranged_recovery:
+                # Do not admit normal work into the ranged transaction.
+                break
 
             # Speculative decode related.
             if request.spec_token_ids:
@@ -910,7 +1267,12 @@ class Scheduler(SchedulerInterface):
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
         # Next, schedule the WAITING requests.
-        if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
+        if (
+            not preempted_reqs
+            and not ranged_prefill_plans
+            and not recovery_barrier_active
+            and self._pause_state == PauseState.UNPAUSED
+        ):
             step_skipped_waiting = create_request_queue(self.policy)
 
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
@@ -1403,9 +1765,7 @@ class Scheduler(SchedulerInterface):
                 if req.request_id in self._model_runner_reset_req_ids
             ]
             if reset_reqs:
-                model_runner_reset_req_ids = {
-                    req.request_id for req in reset_reqs
-                }
+                model_runner_reset_req_ids = {req.request_id for req in reset_reqs}
                 scheduled_running_reqs = [
                     req
                     for req in scheduled_running_reqs
@@ -1501,6 +1861,19 @@ class Scheduler(SchedulerInterface):
                 scheduled_encoder_inputs
             )
 
+        profile_decode_step = (
+            self._kv_hole_decode_profile_enabled
+            and bool(num_scheduled_tokens)
+            and not has_sync_kv_loads
+            and not profile_recovery_requests
+            and not ranged_prefill_plans
+            and all(
+                self.requests[req_id].num_computed_tokens
+                >= self.requests[req_id].num_prompt_tokens
+                for req_id in num_scheduled_tokens
+            )
+        )
+
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
@@ -1512,6 +1885,7 @@ class Scheduler(SchedulerInterface):
             num_common_prefix_blocks=num_common_prefix_blocks,
             preempted_req_ids=self.reset_preempted_req_ids,
             model_runner_reset_req_ids=model_runner_reset_req_ids,
+            ranged_prefill_plans=ranged_prefill_plans,
             # finished_req_ids is an existing state in the scheduler,
             # instead of being newly scheduled in this step.
             # It contains the request IDs that are finished in between
@@ -1526,7 +1900,9 @@ class Scheduler(SchedulerInterface):
             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
             profile_step_id=self.current_step,
             profile_phase=(
-                (
+                "decode"
+                if profile_decode_step
+                else (
                     "mixed"
                     if has_sync_kv_loads and profile_recovery_requests
                     else "initial_kv_load"
@@ -1575,9 +1951,7 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
-        self._model_runner_reset_req_ids.difference_update(
-            model_runner_reset_req_ids
-        )
+        self._model_runner_reset_req_ids.difference_update(model_runner_reset_req_ids)
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -1617,6 +1991,8 @@ class Scheduler(SchedulerInterface):
         )
         self._model_runner_reset_req_ids.discard(request.request_id)
         self._kv_hole_recovery_plans.pop(request.request_id, None)
+        self._discard_ranged_recovery_state(request.request_id)
+        self._ranged_recovery_disabled_req_ids.discard(request.request_id)
         self._kv_hole_recovery_completed_at.pop(request.request_id, None)
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
@@ -1658,7 +2034,8 @@ class Scheduler(SchedulerInterface):
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
         for req_id, num_scheduled_token in num_scheduled_tokens.items():
             request = self.requests[req_id]
-            request.num_computed_tokens += num_scheduled_token
+            if req_id not in scheduler_output.ranged_prefill_plans:
+                request.num_computed_tokens += num_scheduled_token
             request.num_in_flight_tokens += num_scheduled_token
             if self.defer_block_free:
                 # Record the in-flight step, to fence deferred block freeing.
@@ -2013,6 +2390,15 @@ class Scheduler(SchedulerInterface):
         kv_connector_output = model_runner_output.kv_connector_output
         ec_connector_output = model_runner_output.ec_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
+        forward_skipped_req_ids = model_runner_output.forward_skipped_req_ids
+        unexpected_skipped_req_ids = (
+            forward_skipped_req_ids - num_scheduled_tokens.keys()
+        )
+        if unexpected_skipped_req_ids:
+            raise RuntimeError(
+                "Model runner reported unscheduled requests in a skipped "
+                f"forward: {sorted(unexpected_skipped_req_ids)}"
+            )
 
         # Every GPU write enqueued by this and earlier steps has completed, so it is
         # safe to return deferred-free blocks to the pool.
@@ -2028,6 +2414,10 @@ class Scheduler(SchedulerInterface):
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
+        if kv_connector_output and kv_connector_output.pipelined_recovery_registrations:
+            self._register_pipelined_recovery(
+                kv_connector_output.pipelined_recovery_registrations
+            )
         if kv_connector_output and kv_connector_output.hole_recovery_plans:
             self._register_kv_hole_recovery_plans(
                 kv_connector_output.hole_recovery_plans
@@ -2045,6 +2435,119 @@ class Scheduler(SchedulerInterface):
                     kv_connector_output.invalid_block_ids,
                     num_scheduled_tokens,
                 )
+            )
+
+        ranged_completed = model_runner_output.ranged_prefill_completed
+        pipelined_completed = model_runner_output.pipelined_prefill_completed
+        ranged_rejected = model_runner_output.ranged_prefill_rejected
+        if scheduler_output.ranged_prefill_plans:
+            scheduled_ranged = set(scheduler_output.ranged_prefill_plans)
+            acknowledged_ranged = (
+                set(ranged_completed) | set(pipelined_completed) | set(ranged_rejected)
+            )
+            if set(ranged_completed) & set(ranged_rejected):
+                raise RuntimeError(
+                    "Ranged-prefill output both completed and rejected the same request"
+                )
+            if acknowledged_ranged != scheduled_ranged:
+                raise RuntimeError(
+                    "Ranged-prefill acknowledgement mismatch: scheduled="
+                    f"{sorted(scheduled_ranged)}, acknowledged="
+                    f"{sorted(acknowledged_ranged)}"
+                )
+        for req_id, completion in pipelined_completed.items():
+            scheduled_plan = scheduler_output.ranged_prefill_plans.get(req_id)
+            request = self.requests.get(req_id)
+            if scheduled_plan is None or request is None:
+                continue
+            if scheduled_plan.pipeline_id is None:
+                raise RuntimeError(
+                    f"Unexpected pipelined completion for non-pipeline request {req_id}"
+                )
+            if completion.execution_id != scheduled_plan.execution_id:
+                raise RuntimeError(
+                    "Stale pipelined recovery completion for request "
+                    f"{req_id}: got {completion.execution_id}, expected "
+                    f"{scheduled_plan.execution_id}"
+                )
+            state = self._ranged_recovery_states.get(req_id)
+            if state is None or state.in_flight_execution_id != completion.execution_id:
+                raise RuntimeError(
+                    f"Missing pipelined recovery state for {req_id}/"
+                    f"{completion.execution_id}"
+                )
+            request.num_computed_tokens = completion.recoverable_end
+            self._kv_hole_recovery_plans.pop(req_id, None)
+            self._discard_ranged_recovery_state(req_id)
+            self._ranged_recovery_disabled_req_ids.discard(req_id)
+            completed_at = time.monotonic()
+            self._kv_hole_recovery_completed_at[req_id] = completed_at
+            logger.info(
+                "KV_HOLE_PIPELINE recovery_complete request_id=%s "
+                "execution_id=%d holes=%s loaded_ranges=%s "
+                "recoverable_end=%d recomputed_tokens=%d group_count=%d "
+                "timestamp=%.9f",
+                req_id,
+                completion.execution_id,
+                completion.holes,
+                completion.loaded_ranges,
+                completion.recoverable_end,
+                completion.recomputed_tokens,
+                completion.group_count,
+                completed_at,
+            )
+        for req_id, reason in ranged_rejected.items():
+            scheduled_plan = scheduler_output.ranged_prefill_plans.get(req_id)
+            if scheduled_plan is None:
+                continue
+            self._ranged_recovery_disabled_req_ids.add(req_id)
+            self._discard_ranged_recovery_state(req_id)
+            logger.warning(
+                "Ranged KV recovery rejected for request %s; falling back to "
+                "sequential recovery: %s",
+                req_id,
+                reason,
+            )
+        for req_id, execution_id in ranged_completed.items():
+            scheduled_plan = scheduler_output.ranged_prefill_plans.get(req_id)
+            request = self.requests.get(req_id)
+            if scheduled_plan is None or request is None:
+                continue
+            if scheduled_plan.execution_id != execution_id:
+                raise RuntimeError(
+                    "Stale ranged-prefill completion for request "
+                    f"{req_id}: got {execution_id}, expected "
+                    f"{scheduled_plan.execution_id}"
+                )
+            state = self._ranged_recovery_states.get(req_id)
+            if state is None or state.in_flight_execution_id != execution_id:
+                raise RuntimeError(
+                    "Missing ranged recovery state for completion "
+                    f"{req_id}/{execution_id}"
+                )
+            if state.next_group_index != scheduled_plan.group_start_index:
+                raise RuntimeError(
+                    "Out-of-order ranged-prefill completion for request "
+                    f"{req_id}: got group {scheduled_plan.group_start_index}, "
+                    f"expected {state.next_group_index}"
+                )
+            state.next_group_index = scheduled_plan.group_end_index
+            state.in_flight_execution_id = None
+            if not scheduled_plan.is_final_slice:
+                continue
+            request.num_computed_tokens = scheduled_plan.recoverable_end
+            self._kv_hole_recovery_plans.pop(req_id, None)
+            self._discard_ranged_recovery_state(req_id)
+            self._ranged_recovery_disabled_req_ids.discard(req_id)
+            completed_at = time.monotonic()
+            self._kv_hole_recovery_completed_at[req_id] = completed_at
+            logger.info(
+                "KV_HOLE_RECOVERY ranged_recovery_complete request_id=%s "
+                "execution_id=%d ranges=%s timestamp=%.9f",
+                req_id,
+                execution_id,
+                scheduled_plan.ranges,
+                completed_at,
             )
 
         # Persist per-step routed experts into the scheduler-side slot
@@ -2087,6 +2590,20 @@ class Scheduler(SchedulerInterface):
             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
                 # skip failed or rescheduled requests from KV load failure
                 continue
+            if req_id in forward_skipped_req_ids:
+                # A synchronous load failure skips forward for the complete TP
+                # batch. _update_after_schedule() optimistically advanced
+                # ordinary requests, so undo that advance and retry them. The
+                # failing request was handled above from its recovery plan and
+                # must not be decremented a second time.
+                if (
+                    request is not None
+                    and not request.is_finished()
+                    and req_id not in scheduler_output.ranged_prefill_plans
+                ):
+                    request.num_computed_tokens -= num_tokens_scheduled
+                    assert request.num_computed_tokens >= 0
+                continue
             if request is None or request.is_finished():
                 # The request is already finished. This can happen if the
                 # request is aborted while the model is executing it (e.g.,
@@ -2110,9 +2627,15 @@ class Scheduler(SchedulerInterface):
                     "Model runner produced output before KV hole recovery "
                     f"completed for request {req_id}"
                 )
-            if generated_token_ids and (
-                completed_at := self._kv_hole_recovery_completed_at.pop(req_id, None)
-            ) is not None:
+            if (
+                generated_token_ids
+                and (
+                    completed_at := self._kv_hole_recovery_completed_at.pop(
+                        req_id, None
+                    )
+                )
+                is not None
+            ):
                 first_output_at = time.monotonic()
                 if first_output_at < completed_at:
                     raise RuntimeError(
@@ -2719,6 +3242,8 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         self._model_runner_reset_req_ids.discard(request.request_id)
         self._kv_hole_recovery_plans.pop(request.request_id, None)
+        self._discard_ranged_recovery_state(request.request_id)
+        self._ranged_recovery_disabled_req_ids.discard(request.request_id)
         self._kv_hole_recovery_completed_at.pop(request.request_id, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
@@ -3319,14 +3844,89 @@ class Scheduler(SchedulerInterface):
 
         return affected_req_ids, total_affected_tokens, blocks_to_evict
 
-    def _register_kv_hole_recovery_plans(
-        self, plans: list[KVHoleRecoveryPlan]
+    def _register_pipelined_recovery(
+        self, registrations: list[KVPipelinedRecoveryRegistration]
     ) -> None:
+        """Register a provisional failure while suffix reads keep running."""
+        if not self._pipelined_recovery_enabled:
+            return
+        for registration in registrations:
+            request_id = registration.request_id
+            request = self.requests.get(request_id)
+            if request is None or request_id in self._ranged_recovery_states:
+                continue
+            hole_start, hole_end = registration.first_failed_range
+            if (
+                hole_start < 0
+                or hole_start >= hole_end
+                or hole_start % self.block_size
+                or hole_end % self.block_size
+                or registration.reserved_end <= hole_end
+            ):
+                self._ranged_recovery_disabled_req_ids.add(request_id)
+                logger.warning(
+                    "Invalid pipelined recovery registration for %s: %s",
+                    request_id,
+                    registration,
+                )
+                continue
+            # This provisional plan is a correctness guard only.  The worker
+            # returns the canonical holes and loaded ranges after all futures
+            # resolve; until then no generated token may be accepted.
+            self._kv_hole_recovery_plans[request_id] = KVHoleRecoveryPlan(
+                request_id=request_id,
+                recoverable_end=registration.reserved_end,
+                holes=[registration.first_failed_range],
+                loaded_ranges=[],
+            )
+            self._ranged_recovery_states[request_id] = _KVRangedRecoveryState(
+                groups=((registration.first_failed_range,),),
+                recoverable_end=registration.reserved_end,
+                pipeline_id=registration.pipeline_id,
+                first_hole_start=hole_start,
+            )
+            self._ranged_recovery_ready.append(request_id)
+            self._ranged_recovery_ready_set.add(request_id)
+            self._model_runner_reset_req_ids.add(request_id)
+            self._kv_hole_recovery_completed_at.pop(request_id, None)
+            logger.info(
+                "KV_HOLE_PIPELINE recovery_registered request_id=%s "
+                "pipeline_id=%s first_hole=%s reserved_end=%d timestamp=%.9f",
+                request_id,
+                registration.pipeline_id,
+                registration.first_failed_range,
+                registration.reserved_end,
+                time.monotonic(),
+            )
+
+    def _register_kv_hole_recovery_plans(self, plans: list[KVHoleRecoveryPlan]) -> None:
         for plan in plans:
             plan.holes.sort()
             plan.loaded_ranges.sort()
             self._kv_hole_recovery_plans[plan.request_id] = plan
             self._kv_hole_recovery_completed_at.pop(plan.request_id, None)
+            if (
+                self._ranged_recovery_enabled
+                and plan.request_id not in self._ranged_recovery_disabled_req_ids
+                and plan.request_id not in self._ranged_recovery_states
+            ):
+                groups = self._normalize_ranged_recovery_groups(plan)
+                if groups is None:
+                    self._ranged_recovery_disabled_req_ids.add(plan.request_id)
+                    logger.warning(
+                        "Ranged KV recovery layout is invalid for request %s; "
+                        "falling back to sequential recovery",
+                        plan.request_id,
+                    )
+                else:
+                    self._ranged_recovery_states[plan.request_id] = (
+                        _KVRangedRecoveryState(
+                            groups=groups,
+                            recoverable_end=plan.recoverable_end,
+                        )
+                    )
+                    self._ranged_recovery_ready.append(plan.request_id)
+                    self._ranged_recovery_ready_set.add(plan.request_id)
             logger.warning(
                 "Registered KV hole recovery plan for request %s: holes=%s, "
                 "loaded_ranges=%s, recoverable_end=%d",
@@ -3336,8 +3936,7 @@ class Scheduler(SchedulerInterface):
                 plan.recoverable_end,
             )
             logger.info(
-                "KV_HOLE_RECOVERY recovery_registered request_id=%s "
-                "timestamp=%.9f",
+                "KV_HOLE_RECOVERY recovery_registered request_id=%s timestamp=%.9f",
                 plan.request_id,
                 time.monotonic(),
             )
@@ -3373,11 +3972,12 @@ class Scheduler(SchedulerInterface):
             not plan.holes and not plan.loaded_ranges
         ):
             self._kv_hole_recovery_plans.pop(request.request_id, None)
+            self._discard_ranged_recovery_state(request.request_id)
+            self._ranged_recovery_disabled_req_ids.discard(request.request_id)
             completed_at = time.monotonic()
             self._kv_hole_recovery_completed_at[request.request_id] = completed_at
             logger.info(
-                "KV_HOLE_RECOVERY recovery_complete request_id=%s "
-                "timestamp=%.9f",
+                "KV_HOLE_RECOVERY recovery_complete request_id=%s timestamp=%.9f",
                 request.request_id,
                 completed_at,
             )

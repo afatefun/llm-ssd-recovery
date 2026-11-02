@@ -21,7 +21,7 @@ import functools
 import gc
 import os
 import time
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from typing import Any, NamedTuple
 
@@ -67,6 +67,7 @@ from vllm.tasks import SupportedTask
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
+from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -76,6 +77,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
+    KVPipelinedRecoveryCompletion,
     ModelRunnerOutput,
     RoutedExpertsTensors,
 )
@@ -142,6 +144,14 @@ from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler
+from vllm.v1.worker.gpu.ranged_recovery import (
+    KVRangeReadiness,
+    RangedForwardImplementation,
+    generic_ranged_forward_support_error,
+    get_requested_ranged_forward_implementation,
+    make_loaded_range_groups,
+    set_generic_ranged_forward_context,
+)
 from vllm.v1.worker.gpu.sample.batch_shard import (
     BatchSharder,
     all_to_all_logits,
@@ -1113,6 +1123,626 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for mm_hash in scheduler_output.free_encoder_mm_hashes:
                 self.encoder_cache.free_encoder_cache(mm_hash)
 
+    def _execute_ranged_prefill(
+        self, scheduler_output: SchedulerOutput
+    ) -> ModelRunnerOutput:
+        plans = scheduler_output.ranged_prefill_plans
+        assert plans, "ranged recovery step must contain at least one plan"
+        if any(plan.pipeline_id is not None for plan in plans.values()):
+            return self._execute_pipelined_prefill(scheduler_output)
+        req_ids = list(plans)
+        range_groups = {
+            req_id: make_loaded_range_groups(plan.range_groups)
+            for req_id, plan in plans.items()
+        }
+
+        rejection = None
+        vllm_config = getattr(self, "vllm_config", None)
+        requested_impl = get_requested_ranged_forward_implementation(vllm_config)
+        generic_support_error = generic_ranged_forward_support_error(
+            self.model, vllm_config
+        )
+        model_support_error = None
+        if not hasattr(self.model, "forward_ranged"):
+            model_support_error = f"unsupported model {type(self.model).__name__}"
+        elif callable(
+            support_check := getattr(self.model, "ranged_prefill_support_error", None)
+        ):
+            model_support_error = support_check()
+
+        if requested_impl == RangedForwardImplementation.GENERIC:
+            if generic_support_error is None:
+                forward_impl = RangedForwardImplementation.GENERIC
+            elif model_support_error is None:
+                forward_impl = RangedForwardImplementation.MODEL
+                logger.warning_once(
+                    "Generic ranged forward is unavailable (%s); using the "
+                    "temporary model-owned compatibility path.",
+                    generic_support_error,
+                )
+            else:
+                forward_impl = RangedForwardImplementation.GENERIC
+                rejection = (
+                    f"generic ranged forward: {generic_support_error}; "
+                    f"model fallback: {model_support_error}"
+                )
+        else:
+            forward_impl = RangedForwardImplementation.MODEL
+            rejection = model_support_error
+
+        if rejection is None and self.parallel_config.pipeline_parallel_size != 1:
+            rejection = "pipeline parallelism is unsupported"
+        elif rejection is None and self.dcp_size != 1:
+            rejection = "decode context parallelism is unsupported"
+        elif rejection is None and (
+            self.lora_config is not None or self.speculative_config is not None
+        ):
+            rejection = "LoRA/speculative decoding is unsupported"
+        elif rejection is None and len(self.block_tables.block_tables) != 1:
+            rejection = "hybrid or multi-group KV cache is unsupported"
+        elif (
+            rejection is None
+            and sum(plan.num_tokens for plan in plans.values()) > self.max_num_tokens
+        ):
+            rejection = "ranged token count exceeds runner capacity"
+        elif rejection is None and any(
+            req_id not in self.req_states.req_id_to_index for req_id in req_ids
+        ):
+            rejection = "ranged request state is missing"
+        elif rejection is None and any(
+            not plan.ranges or plan.num_tokens <= 0 for plan in plans.values()
+        ):
+            rejection = "ranged plan contains no tokens"
+
+        if rejection is not None:
+            return ModelRunnerOutput(
+                req_ids=req_ids,
+                req_id_to_index={req_id: index for index, req_id in enumerate(req_ids)},
+                sampled_token_ids=[],
+                ranged_prefill_rejected={req_id: rejection for req_id in req_ids},
+            )
+
+        req_indices = [self.req_states.req_id_to_index[req_id] for req_id in req_ids]
+        kernel_block_size = self.block_tables.kernel_block_sizes[0]
+        max_num_blocks = max(
+            (plan.recoverable_end + kernel_block_size - 1) // kernel_block_size
+            for plan in plans.values()
+        )
+        position_parts: list[torch.Tensor] = []
+        input_id_parts: list[torch.Tensor] = []
+        slot_mapping_parts: list[torch.Tensor] = []
+        block_table_rows: list[torch.Tensor] = []
+        query_lengths: list[int] = []
+        seq_len_values: list[int] = []
+        for req_id, req_idx in zip(req_ids, req_indices, strict=True):
+            plan = plans[req_id]
+            source_table = self.block_tables.block_tables[0].gpu[
+                req_idx, :max_num_blocks
+            ]
+            for start, end in plan.ranges:
+                range_positions = torch.arange(
+                    start, end, dtype=torch.long, device=self.device
+                )
+                position_parts.append(range_positions)
+                input_id_parts.append(
+                    self.req_states.all_token_ids.gpu[req_idx, range_positions].long()
+                )
+                token_block_indices = torch.div(
+                    range_positions, kernel_block_size, rounding_mode="floor"
+                )
+                slot_mapping_parts.append(
+                    (
+                        source_table[token_block_indices] * kernel_block_size
+                        + range_positions.remainder(kernel_block_size)
+                    ).to(torch.int64)
+                )
+                block_table_rows.append(source_table)
+                query_lengths.append(end - start)
+                seq_len_values.append(end)
+
+        positions = torch.cat(position_parts)
+        input_ids = torch.cat(input_id_parts)
+        slot_mapping = torch.cat(slot_mapping_parts)
+        query_start_loc = torch.tensor(
+            [0, *np.cumsum(query_lengths).tolist()],
+            dtype=torch.int32,
+            device=self.device,
+        )
+        seq_lens = torch.tensor(seq_len_values, dtype=torch.int32, device=self.device)
+        block_table = torch.stack(block_table_rows).contiguous()
+        total_tokens = sum(plan.num_tokens for plan in plans.values())
+
+        attn_metadata = FlashAttentionMetadata(
+            num_actual_tokens=total_tokens,
+            max_query_len=max(query_lengths),
+            query_start_loc=query_start_loc,
+            max_seq_len=int(seq_lens.max().item()),
+            seq_lens=seq_lens,
+            block_table=block_table,
+            slot_mapping=slot_mapping,
+            use_cascade=False,
+            common_prefix_len=0,
+            cu_prefix_query_lens=None,
+            prefix_kv_lens=None,
+            suffix_kv_lens=None,
+        )
+
+        connector_kwargs = dict(
+            scheduler_output=scheduler_output,
+            request_state_indices=torch.tensor(
+                req_indices, dtype=torch.int32, device=self.device
+            ),
+            request_ids=req_ids,
+            num_tokens=total_tokens,
+        )
+        profile_events = None
+        ranged_start = ranged_end = None
+        breakdown_available = forward_impl == RangedForwardImplementation.MODEL
+        if os.getenv("KV_HOLE_PROFILE") == "1":
+            if breakdown_available:
+                profile_events = {
+                    "qkv": [],
+                    "kv_scatter": [],
+                    "attention": [],
+                    "output_mlp": [],
+                }
+            ranged_start = torch.cuda.Event(enable_timing=True)
+            ranged_end = torch.cuda.Event(enable_timing=True)
+        forward_context = (
+            set_generic_ranged_forward_context(
+                self.vllm_config,
+                attn_metadata,
+                slot_mapping,
+                total_tokens,
+                max(plan.group_size for plan in plans.values()),
+            )
+            if forward_impl == RangedForwardImplementation.GENERIC
+            else nullcontext()
+        )
+        with forward_context:
+            self.kv_connector.pre_forward(**connector_kwargs)
+            if ranged_start is not None:
+                ranged_start.record()
+            if forward_impl == RangedForwardImplementation.GENERIC:
+                self.model(input_ids=input_ids, positions=positions)
+            else:
+                self.model.forward_ranged(
+                    input_ids=input_ids,
+                    positions=positions,
+                    attn_metadata=attn_metadata,
+                    slot_mapping=slot_mapping,
+                    group_size=max(plan.group_size for plan in plans.values()),
+                    profile_events=profile_events,
+                )
+        # Completion is a commit boundary: the scheduler may expose loaded
+        # suffix KV immediately after this ack, so all hole KV writes must be
+        # visible before returning it. This synchronization is recovery-only.
+        if ranged_end is None:
+            ranged_end = torch.cuda.Event()
+        ranged_end.record()
+        ranged_end.synchronize()
+        for request_groups in range_groups.values():
+            for group in request_groups:
+                group.readiness = KVRangeReadiness.CONSUMED
+        if ranged_start is not None:
+            assert ranged_start is not None
+
+            def total_elapsed(name: str) -> float:
+                if profile_events is None:
+                    return 0.0
+                return sum(
+                    start.elapsed_time(end) for start, end in profile_events[name]
+                )
+
+            for req_id, plan in plans.items():
+                range_spec = ",".join(f"{start}:{end}" for start, end in plan.ranges)
+                logger.info(
+                    "KV_HOLE_RANGED_PROFILE step_id=%s tp_rank=%s "
+                    "request_id=%s execution_id=%d ranged_hole_count=%d "
+                    "ranged_token_count=%d ranged_group_count=%d "
+                    "group_start_index=%d group_end_index=%d "
+                    "total_group_count=%d is_final_slice=%s ranges=%s "
+                    "ranged_qkv_ms=%.6f ranged_kv_scatter_ms=%.6f "
+                    "ranged_attention_ms=%.6f ranged_output_mlp_ms=%.6f "
+                    "ranged_forward_ms=%.6f ranged_recovery_rounds=1 "
+                    "ranged_forward_impl=%s ranged_breakdown_available=%d",
+                    scheduler_output.profile_step_id,
+                    get_tp_group().rank_in_group,
+                    req_id,
+                    plan.execution_id,
+                    len(plan.ranges),
+                    plan.num_tokens,
+                    len(range_groups[req_id]),
+                    plan.group_start_index,
+                    plan.group_end_index,
+                    plan.total_group_count,
+                    plan.is_final_slice,
+                    range_spec,
+                    total_elapsed("qkv"),
+                    total_elapsed("kv_scatter"),
+                    total_elapsed("attention"),
+                    total_elapsed("output_mlp"),
+                    ranged_start.elapsed_time(ranged_end),
+                    forward_impl.value,
+                    int(breakdown_available),
+                )
+        self.kv_connector.finish_forward()
+        kv_output = self.kv_connector.post_forward(
+            scheduler_output.finished_req_ids, wait_for_save=False
+        )
+
+        has_counter_write = False
+        for req_id, req_idx in zip(req_ids, req_indices, strict=True):
+            plan = plans[req_id]
+            if not plan.is_final_slice:
+                continue
+            self.req_states.num_computed_tokens_np[req_idx] = plan.recoverable_end
+            self.req_states.num_computed_prefill_tokens[req_idx] = min(
+                plan.recoverable_end, int(self.req_states.prefill_len.np[req_idx])
+            )
+            self.req_states.num_computed_tokens.stage_write_elem(
+                req_idx, plan.recoverable_end
+            )
+            has_counter_write = True
+        if has_counter_write:
+            self.req_states.num_computed_tokens.apply_write()
+        return ModelRunnerOutput(
+            req_ids=req_ids,
+            req_id_to_index={req_id: index for index, req_id in enumerate(req_ids)},
+            sampled_token_ids=[],
+            kv_connector_output=kv_output,
+            ranged_prefill_completed={
+                req_id: plan.execution_id for req_id, plan in plans.items()
+            },
+        )
+
+    def _run_generic_pipeline_group(
+        self,
+        req_idx: int,
+        ranges: list[tuple[int, int]],
+        recoverable_end: int,
+        group_size: int,
+    ) -> tuple[int, int]:
+        """Run one model-agnostic ranged group and return its wall interval."""
+        kernel_block_size = self.block_tables.kernel_block_sizes[0]
+        max_num_blocks = (
+            recoverable_end + kernel_block_size - 1
+        ) // kernel_block_size
+        source_table = self.block_tables.block_tables[0].gpu[
+            req_idx, :max_num_blocks
+        ]
+        position_parts: list[torch.Tensor] = []
+        input_id_parts: list[torch.Tensor] = []
+        slot_mapping_parts: list[torch.Tensor] = []
+        block_table_rows: list[torch.Tensor] = []
+        query_lengths: list[int] = []
+        seq_len_values: list[int] = []
+        for start, end in ranges:
+            range_positions = torch.arange(
+                start, end, dtype=torch.long, device=self.device
+            )
+            position_parts.append(range_positions)
+            input_id_parts.append(
+                self.req_states.all_token_ids.gpu[req_idx, range_positions].long()
+            )
+            token_block_indices = torch.div(
+                range_positions, kernel_block_size, rounding_mode="floor"
+            )
+            slot_mapping_parts.append(
+                (
+                    source_table[token_block_indices] * kernel_block_size
+                    + range_positions.remainder(kernel_block_size)
+                ).to(torch.int64)
+            )
+            block_table_rows.append(source_table)
+            query_lengths.append(end - start)
+            seq_len_values.append(end)
+
+        positions = torch.cat(position_parts)
+        input_ids = torch.cat(input_id_parts)
+        slot_mapping = torch.cat(slot_mapping_parts)
+        query_start_loc = torch.tensor(
+            [0, *np.cumsum(query_lengths).tolist()],
+            dtype=torch.int32,
+            device=self.device,
+        )
+        seq_lens = torch.tensor(seq_len_values, dtype=torch.int32, device=self.device)
+        total_tokens = sum(query_lengths)
+        attn_metadata = FlashAttentionMetadata(
+            num_actual_tokens=total_tokens,
+            max_query_len=max(query_lengths),
+            query_start_loc=query_start_loc,
+            max_seq_len=int(seq_lens.max().item()),
+            seq_lens=seq_lens,
+            block_table=torch.stack(block_table_rows).contiguous(),
+            slot_mapping=slot_mapping,
+            use_cascade=False,
+            common_prefix_len=0,
+            cu_prefix_query_lens=None,
+            prefix_kv_lens=None,
+            suffix_kv_lens=None,
+        )
+        start_ns = time.perf_counter_ns()
+        with set_generic_ranged_forward_context(
+            self.vllm_config,
+            attn_metadata,
+            slot_mapping,
+            total_tokens,
+            group_size,
+        ):
+            self.model(input_ids=input_ids, positions=positions)
+        # This boundary is intentional: later holes may attend to KV produced
+        # by this group, while SSD reads and copies on the dedicated load
+        # stream continue during the wait.
+        done = torch.cuda.Event()
+        done.record()
+        done.synchronize()
+        return start_ns, time.perf_counter_ns()
+
+    def _execute_pipelined_prefill(
+        self, scheduler_output: SchedulerOutput
+    ) -> ModelRunnerOutput:
+        """Overlap per-chunk LocalDisk reads/copies with generic hole forward."""
+        plans = scheduler_output.ranged_prefill_plans
+        req_ids = list(plans)
+        rejection = None
+        if len(plans) != 1:
+            rejection = "pipelined recovery currently supports one request per step"
+        else:
+            plan = plans[req_ids[0]]
+            if plan.pipeline_id is None:
+                rejection = "missing range-load pipeline id"
+            elif (
+                support_error := generic_ranged_forward_support_error(
+                    self.model, getattr(self, "vllm_config", None)
+                )
+            ) is not None:
+                rejection = f"generic ranged forward: {support_error}"
+            elif self.parallel_config.pipeline_parallel_size != 1:
+                rejection = "pipeline parallelism is unsupported"
+            elif self.dcp_size != 1:
+                rejection = "decode context parallelism is unsupported"
+            elif self.lora_config is not None or self.speculative_config is not None:
+                rejection = "LoRA/speculative decoding is unsupported"
+            elif len(self.block_tables.block_tables) != 1:
+                rejection = "hybrid or multi-group KV cache is unsupported"
+            elif req_ids[0] not in self.req_states.req_id_to_index:
+                rejection = "pipelined request state is missing"
+
+        if rejection is not None:
+            for req_id, plan in plans.items():
+                if plan.pipeline_id is not None:
+                    self.kv_connector.cancel_range_load_pipeline(
+                        req_id, plan.pipeline_id
+                    )
+            return ModelRunnerOutput(
+                req_ids=req_ids,
+                req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
+                sampled_token_ids=[],
+                ranged_prefill_rejected={req_id: rejection for req_id in req_ids},
+            )
+
+        req_id = req_ids[0]
+        plan = plans[req_id]
+        assert plan.pipeline_id is not None
+        req_idx = self.req_states.req_id_to_index[req_id]
+        pipeline = self.kv_connector.get_range_load_pipeline(
+            req_id, plan.pipeline_id
+        )
+        if pipeline is None:
+            return ModelRunnerOutput(
+                req_ids=[req_id],
+                req_id_to_index={req_id: 0},
+                sampled_token_ids=[],
+                ranged_prefill_rejected={req_id: "range-load pipeline was lost"},
+            )
+
+        connector_kwargs = dict(
+            scheduler_output=scheduler_output,
+            request_state_indices=torch.tensor(
+                [req_idx], dtype=torch.int32, device=self.device
+            ),
+            request_ids=[req_id],
+            num_tokens=plan.num_tokens,
+        )
+        self.kv_connector.pre_forward(**connector_kwargs)
+        holes: list[tuple[int, int]] = []
+        loaded_indices: list[int] = []
+        recoverable_holes: list[int] = []
+        pending_tail_holes: list[int] = []
+        groups_executed = 0
+        recomputed_tokens = 0
+        wait_read_ns = 0
+        wait_copy_ns = 0
+        pipeline_start_ns = time.perf_counter_ns()
+        kv_config = self.vllm_config.kv_transfer_config
+        prefetch_groups = max(
+            1,
+            int(
+                kv_config.get_from_extra_config(
+                    "kv_hole_recovery_pipeline_prefetch_groups", 2
+                )
+            ),
+        )
+        # In the alternating RAID0 layout one hole group spans at most twice
+        # as many chunks.  This bounded window is deliberately conservative;
+        # advancing the frontier resubmits newly ready chunks.
+        prefetch_chunk_window = prefetch_groups * plan.group_size * 2
+
+        def state_value(state: Any) -> str:
+            return str(getattr(state, "value", state))
+
+        def global_chunk_state(index: int) -> str:
+            nonlocal wait_read_ns
+            while True:
+                local_state = state_value(pipeline.poll_read(index))
+                flags = torch.tensor(
+                    [int(local_state == "reading"), int(local_state == "read_failed")],
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                global_flags = get_tp_group().all_reduce(flags)
+                if int(global_flags[0].item()) == 0:
+                    return "read_failed" if int(global_flags[1].item()) else "cpu_ready"
+                # Do useful forward work rather than waiting for an unrelated
+                # suffix read merely to fill a four-hole group.
+                if recoverable_holes:
+                    run_ready_groups(force=True)
+                wait_start = time.perf_counter_ns()
+                if local_state == "reading":
+                    pipeline.wait_read(index)
+                else:
+                    time.sleep(0.0001)
+                wait_read_ns += time.perf_counter_ns() - wait_start
+
+        def run_ready_groups(force: bool = False) -> None:
+            nonlocal groups_executed, recomputed_tokens, wait_copy_ns
+            while len(recoverable_holes) >= plan.group_size or (
+                force and recoverable_holes
+            ):
+                take = min(plan.group_size, len(recoverable_holes))
+                group_indices = recoverable_holes[:take]
+                del recoverable_holes[:take]
+                group_ranges = [
+                    (pipeline.chunks[index].start, pipeline.chunks[index].end)
+                    for index in group_indices
+                ]
+                max_hole_start = max(start for start, _end in group_ranges)
+                dependency_indices = [
+                    index
+                    for index in loaded_indices
+                    if pipeline.chunks[index].end <= max_hole_start
+                ]
+                for index in dependency_indices:
+                    wait_start = time.perf_counter_ns()
+                    pipeline.wait_copy(index)
+                    wait_copy_ns += time.perf_counter_ns() - wait_start
+                pipeline.poll_copy_completions()
+                start_ns, end_ns = self._run_generic_pipeline_group(
+                    req_idx,
+                    group_ranges,
+                    plan.recoverable_end,
+                    plan.group_size,
+                )
+                pipeline.poll_copy_completions()
+                pipeline.record_forward(start_ns, end_ns)
+                pipeline.mark_consumed(group_indices)
+                groups_executed += 1
+                recomputed_tokens += sum(end - start for start, end in group_ranges)
+
+        try:
+            for index, chunk in enumerate(pipeline.chunks):
+                state = global_chunk_state(index)
+                if state == "read_failed":
+                    pipeline.mark_recompute_required(index)
+                    pending_tail_holes.append(index)
+                    continue
+
+                loaded_indices.append(index)
+                pipeline.submit_all_cpu_ready(
+                    limit=min(len(pipeline.chunks), index + prefetch_chunk_window + 1)
+                )
+                if pending_tail_holes:
+                    holes.extend(
+                        (pipeline.chunks[pos].start, pipeline.chunks[pos].end)
+                        for pos in pending_tail_holes
+                    )
+                    recoverable_holes.extend(pending_tail_holes)
+                    pending_tail_holes.clear()
+                run_ready_groups()
+
+            # Holes followed by a successful chunk are recoverable. Remaining
+            # failures are a normal tail miss and are left to contiguous prefill.
+            run_ready_groups(force=True)
+            recoverable_end = (
+                pipeline.chunks[loaded_indices[-1]].end
+                if holes and loaded_indices
+                else plan.ranges[0][0]
+            )
+            loaded_indices = [
+                index
+                for index in loaded_indices
+                if pipeline.chunks[index].end <= recoverable_end
+            ]
+            for index in loaded_indices:
+                wait_start = time.perf_counter_ns()
+                pipeline.wait_copy(index)
+                wait_copy_ns += time.perf_counter_ns() - wait_start
+
+            loaded_ranges: list[tuple[int, int]] = []
+            for index in loaded_indices:
+                start, end = pipeline.chunks[index].start, pipeline.chunks[index].end
+                if holes and end <= holes[0][0]:
+                    continue
+                if loaded_ranges and loaded_ranges[-1][1] == start:
+                    loaded_ranges[-1] = (loaded_ranges[-1][0], end)
+                else:
+                    loaded_ranges.append((start, end))
+            profile = pipeline.profile()
+            drain_ms = (time.perf_counter_ns() - pipeline_start_ns) / 1e6
+            if os.getenv("KV_HOLE_PROFILE") == "1":
+                logger.info(
+                    "KV_HOLE_PIPELINE_PROFILE step_id=%s tp_rank=%s "
+                    "request_id=%s execution_id=%d pipeline_group_count=%d "
+                    "pipeline_group_tokens=%d pipeline_wait_for_read_ms=%.6f "
+                    "pipeline_wait_for_copy_ms=%.6f "
+                    "pipeline_read_forward_overlap_ms=%.6f "
+                    "pipeline_copy_forward_overlap_ms=%.6f "
+                    "pipeline_startup_ms=%.6f "
+                    "pipeline_ssd_read_start_ns=%d pipeline_ssd_read_end_ns=%d "
+                    "pipeline_gpu_copy_start_ns=%d pipeline_gpu_copy_end_ns=%d "
+                    "pipeline_forward_start_ns=%d pipeline_forward_end_ns=%d "
+                    "pipeline_drain_ms=%.6f",
+                    scheduler_output.profile_step_id,
+                    get_tp_group().rank_in_group,
+                    req_id,
+                    plan.execution_id,
+                    groups_executed,
+                    recomputed_tokens,
+                    wait_read_ns / 1e6,
+                    wait_copy_ns / 1e6,
+                    profile["pipeline_read_forward_overlap_ms"],
+                    profile["pipeline_copy_forward_overlap_ms"],
+                    profile["pipeline_startup_ms"],
+                    int(profile["pipeline_ssd_read_start_ns"]),
+                    int(profile["pipeline_ssd_read_end_ns"]),
+                    int(profile["pipeline_gpu_copy_start_ns"]),
+                    int(profile["pipeline_gpu_copy_end_ns"]),
+                    int(profile["pipeline_forward_start_ns"]),
+                    int(profile["pipeline_forward_end_ns"]),
+                    drain_ms,
+                )
+            completion = KVPipelinedRecoveryCompletion(
+                execution_id=plan.execution_id,
+                holes=holes,
+                loaded_ranges=loaded_ranges,
+                recoverable_end=recoverable_end,
+                recomputed_tokens=recomputed_tokens,
+                group_count=groups_executed,
+            )
+        except Exception:
+            self.kv_connector.cancel_range_load_pipeline(req_id, plan.pipeline_id)
+            raise
+
+        self.kv_connector.finish_forward()
+        kv_output = self.kv_connector.post_forward(
+            scheduler_output.finished_req_ids, wait_for_save=False
+        )
+        self.kv_connector.cancel_range_load_pipeline(req_id, plan.pipeline_id)
+        self.req_states.num_computed_tokens_np[req_idx] = recoverable_end
+        self.req_states.num_computed_prefill_tokens[req_idx] = min(
+            recoverable_end, int(self.req_states.prefill_len.np[req_idx])
+        )
+        self.req_states.num_computed_tokens.stage_write_elem(req_idx, recoverable_end)
+        self.req_states.num_computed_tokens.apply_write()
+        return ModelRunnerOutput(
+            req_ids=[req_id],
+            req_id_to_index={req_id: 0},
+            sampled_token_ids=[],
+            kv_connector_output=kv_output,
+            pipelined_prefill_completed={req_id: completion},
+        )
+
     def update_pp_decode_requests(self):
         # For non-last PP ranks, update decode requests with sampler output from
         # the prior step in which they were scheduled (pp_size steps ago).
@@ -1644,17 +2274,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
-        profile_recovery_step = (
+        profile_phase = scheduler_output.profile_phase
+        profile_step = (
             not dummy_run
-            and os.getenv("KV_HOLE_PROFILE") == "1"
-            and scheduler_output.profile_phase is not None
+            and profile_phase is not None
+            and (
+                (
+                    profile_phase == "decode"
+                    and os.getenv("KV_HOLE_PROFILE_DECODE") == "1"
+                )
+                or (profile_phase != "decode" and os.getenv("KV_HOLE_PROFILE") == "1")
+            )
         )
-        prepare_cpu_start_ns = (
-            time.perf_counter_ns() if profile_recovery_step else 0
-        )
+        prepare_cpu_start_ns = time.perf_counter_ns() if profile_step else 0
         prepare_cuda_start = prepare_cuda_end = None
         forward_cuda_start = forward_cuda_end = None
-        if profile_recovery_step:
+        if profile_step:
             prepare_cuda_start = torch.cuda.Event(enable_timing=True)
             prepare_cuda_end = torch.cuda.Event(enable_timing=True)
             forward_cuda_start = torch.cuda.Event(enable_timing=True)
@@ -1669,6 +2304,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.add_requests(scheduler_output)
             self.update_requests(scheduler_output)
             self.block_tables.apply_staged_writes()
+            if scheduler_output.ranged_prefill_plans:
+                return self._execute_ranged_prefill(scheduler_output)
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -1910,7 +2547,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         prepare_input_cpu_us = (
             (time.perf_counter_ns() - prepare_cpu_start_ns) / 1000
-            if profile_recovery_step
+            if profile_step
             else 0.0
         )
         if prepare_cuda_end is not None:
@@ -1937,6 +2574,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 **connector_kwargs, attn_metadata=attn_metadata
             )
+            if self.kv_connector.should_skip_forward(scheduler_output):
+                self.kv_connector.finish_forward()
+                kv_output = self.kv_connector.post_forward(
+                    scheduler_output.finished_req_ids, wait_for_save=False
+                )
+                output = ModelRunnerOutput.with_kv_conn_output_only(
+                    kv_output,
+                    set(scheduler_output.num_scheduled_tokens),
+                )
+                return ModelRunnerOutput.with_ec_conn_output(
+                    output, ec_connector_output
+                )
             if forward_cuda_start is not None:
                 forward_cuda_start.record()
             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
@@ -1965,6 +2614,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 is_padding=input_batch.is_padding,
             ):
                 self.kv_connector.pre_forward(**connector_kwargs)
+                if self.kv_connector.should_skip_forward(scheduler_output):
+                    self.kv_connector.finish_forward()
+                    kv_output = self.kv_connector.post_forward(
+                        scheduler_output.finished_req_ids, wait_for_save=False
+                    )
+                    output = ModelRunnerOutput.with_kv_conn_output_only(
+                        kv_output,
+                        set(scheduler_output.num_scheduled_tokens),
+                    )
+                    return ModelRunnerOutput.with_ec_conn_output(
+                        output, ec_connector_output
+                    )
                 if forward_cuda_start is not None:
                     forward_cuda_start.record()
                 if ubatch_state is not None:
@@ -2010,14 +2671,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         finished_req_ids = scheduler_output.finished_req_ids
         kv_hole_profile_state = None
-        if profile_recovery_step:
+        if profile_step:
             assert prepare_cuda_start is not None
             assert prepare_cuda_end is not None
             assert forward_cuda_start is not None
             assert forward_cuda_end is not None
             kv_hole_profile_state = KVHoleProfileState(
                 step_id=scheduler_output.profile_step_id,
-                phase=scheduler_output.profile_phase or "unknown",
+                phase=profile_phase or "unknown",
                 request_ids=tuple(scheduler_output.num_scheduled_tokens),
                 scheduled_tokens=tuple(scheduler_output.num_scheduled_tokens.items()),
                 total_tokens=scheduler_output.total_num_scheduled_tokens,

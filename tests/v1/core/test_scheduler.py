@@ -132,6 +132,68 @@ def test_add_requests():
         assert len(scheduler.waiting) == i + 1
 
 
+@pytest.mark.parametrize("profile_decode", [False, True])
+def test_decode_profile_phase_is_opt_in(
+    monkeypatch: pytest.MonkeyPatch, profile_decode: bool
+) -> None:
+    if profile_decode:
+        monkeypatch.setenv("KV_HOLE_PROFILE_DECODE", "1")
+    else:
+        monkeypatch.delenv("KV_HOLE_PROFILE_DECODE", raising=False)
+    monkeypatch.delenv("KV_HOLE_PROFILE", raising=False)
+
+    scheduler = create_scheduler()
+    request = create_requests(num_requests=1)[0]
+    scheduler.add_request(request)
+
+    prefill = scheduler.schedule()
+    assert prefill.profile_phase is None
+    scheduler.update_from_output(
+        prefill,
+        ModelRunnerOutput(
+            req_ids=[request.request_id],
+            req_id_to_index={request.request_id: 0},
+            sampled_token_ids=[[1000]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+    decode = scheduler.schedule()
+    assert decode.profile_phase == ("decode" if profile_decode else None)
+    assert decode.num_scheduled_tokens == {request.request_id: 1}
+
+
+def test_batch_forward_skip_rolls_back_all_scheduled_requests():
+    """A failed sync load skips the whole batch, not only the failed request."""
+    scheduler = create_scheduler()
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+
+    scheduler_output = scheduler.schedule()
+    scheduled_req_ids = set(scheduler_output.num_scheduled_tokens)
+    assert scheduled_req_ids == {request.request_id for request in requests}
+    assert all(request.num_computed_tokens > 0 for request in requests)
+
+    scheduler.update_from_output(
+        scheduler_output,
+        ModelRunnerOutput(
+            req_ids=[],
+            req_id_to_index={},
+            forward_skipped_req_ids=scheduled_req_ids,
+        ),
+    )
+
+    for request in requests:
+        assert request.num_computed_tokens == 0
+        assert request.num_in_flight_tokens == 0
+
+    retry_output = scheduler.schedule()
+    assert set(retry_output.num_scheduled_tokens) == scheduled_req_ids
+
+
 def test_routed_experts_prompt_start_at_prompt_end():
     """A prompt-end offset should return empty routing data, not crash."""
     scheduler = create_scheduler()

@@ -127,6 +127,43 @@ class NewRequestData:
         )
 
 
+@dataclass(frozen=True)
+class KVRangedPrefillPlan:
+    request_id: str
+    execution_id: int
+    ranges: tuple[tuple[int, int], ...]
+    recoverable_end: int
+    group_size: int = 4
+    fallback_mode: str = "sequential"
+    block_ids: tuple[tuple[int, ...], ...] = ()
+    # The range groups selected for this scheduler step are a contiguous
+    # slice of the request's persistent recovery-group list.  A request is
+    # committed to recoverable_end only after the final slice completes.
+    group_start_index: int = 0
+    group_end_index: int = 1
+    total_group_count: int = 1
+    is_final_slice: bool = True
+    range_groups_override: tuple[tuple[tuple[int, int], ...], ...] = ()
+    pipeline_id: str | None = None
+    reserved_num_tokens: int = 0
+
+    @property
+    def num_tokens(self) -> int:
+        if self.pipeline_id is not None:
+            return self.reserved_num_tokens
+        return sum(end - start for start, end in self.ranges)
+
+    @property
+    def range_groups(self) -> tuple[tuple[tuple[int, int], ...], ...]:
+        """Stable groups used by future read/copy/compute pipelining."""
+        if self.range_groups_override:
+            return self.range_groups_override
+        return tuple(
+            self.ranges[start : start + self.group_size]
+            for start in range(0, len(self.ranges), self.group_size)
+        )
+
+
 @dataclass
 class CachedRequestData:
     req_ids: list[str]
@@ -268,6 +305,9 @@ class SchedulerOutput:
     # Unlike preemption, this does not release scheduler-owned KV blocks.
     model_runner_reset_req_ids: set[str] = field(default_factory=set)
 
+    # Atomic sparse/ranged prefills. These steps are isolated from normal work.
+    ranged_prefill_plans: dict[str, KVRangedPrefillPlan] = field(default_factory=dict)
+
     # Whether any of the scheduled requests use structured output.
     # Set only in async scheduling case.
     has_structured_output_requests: bool = False
@@ -308,9 +348,10 @@ class SchedulerOutput:
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
 
-    # Benchmark-only KV hole recovery profiling metadata. These fields remain
-    # inert unless KV_HOLE_PROFILE=1 and let worker-side CUDA timings be joined
-    # with scheduler and engine-core timings by step ID.
+    # Benchmark-only profiling metadata. Recovery phases remain inert unless
+    # KV_HOLE_PROFILE=1; ordinary decode remains inert unless the independent
+    # KV_HOLE_PROFILE_DECODE=1 switch is enabled. Worker and EngineCore records
+    # are joined by step ID.
     profile_step_id: int = 0
     profile_phase: str | None = None
     profile_recovery_requests: dict[str, dict[str, int]] | None = None

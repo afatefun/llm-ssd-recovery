@@ -4,7 +4,13 @@
 import pytest
 
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
-from vllm.v1.outputs import KVConnectorOutput, KVHoleRecoveryPlan, ModelRunnerOutput
+from vllm.v1.outputs import (
+    KVConnectorOutput,
+    KVHoleRecoveryPlan,
+    KVPipelinedRecoveryRegistration,
+    KVRangeLoadReport,
+    ModelRunnerOutput,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -18,6 +24,8 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
         failed_recving: set[str] | None = None,
         expected_finished_count: int = 0,
         hole_recovery_plans: list[KVHoleRecoveryPlan] | None = None,
+        range_load_reports: list[KVRangeLoadReport] | None = None,
+        pipeline_registrations: list[KVPipelinedRecoveryRegistration] | None = None,
     ):
         self.kv_connector_output = KVConnectorOutput(
             finished_sending=finished_sending,
@@ -26,6 +34,8 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
             failed_recving=failed_recving or set(),
             expected_finished_count=expected_finished_count,
             hole_recovery_plans=hole_recovery_plans or [],
+            range_load_reports=range_load_reports or [],
+            pipelined_recovery_registrations=pipeline_registrations or [],
         )
 
     def __repr__(self):
@@ -157,3 +167,93 @@ def test_aggregate_workers_output_with_hole_recovery_plans():
 
     assert aggregated.hole_recovery_plans == [plan1, plan2]
     assert not aggregated.is_empty()
+
+
+def test_aggregate_tp_range_reports_conservatively():
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    rank0 = KVRangeLoadReport(
+        request_id="req",
+        expected_range=(0, 1280),
+        loaded_ranges=[(0, 256), (512, 1280)],
+        failed_ranges=[(256, 512)],
+        recoverable_end=1280,
+    )
+    rank1 = KVRangeLoadReport(
+        request_id="req",
+        expected_range=(0, 1280),
+        loaded_ranges=[(0, 768), (1024, 1280)],
+        failed_ranges=[(768, 1024)],
+        recoverable_end=1280,
+    )
+
+    aggregated = aggregator.aggregate(
+        [
+            DummyModelRunnerOutput(range_load_reports=[rank0]),
+            DummyModelRunnerOutput(range_load_reports=[rank1]),
+        ]
+    ).kv_connector_output
+
+    assert aggregated.hole_recovery_plans == [
+        KVHoleRecoveryPlan(
+            request_id="req",
+            recoverable_end=1280,
+            holes=[(256, 512), (768, 1024)],
+            loaded_ranges=[(512, 768), (1024, 1280)],
+        )
+    ]
+
+
+def test_aggregate_no_hole_reports_does_not_create_plan():
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    report = KVRangeLoadReport(
+        request_id="req",
+        expected_range=(0, 1024),
+        loaded_ranges=[(0, 1024)],
+        failed_ranges=[],
+        recoverable_end=1024,
+    )
+
+    aggregated = aggregator.aggregate(
+        [
+            DummyModelRunnerOutput(range_load_reports=[report]),
+            DummyModelRunnerOutput(range_load_reports=[report]),
+        ]
+    ).kv_connector_output
+
+    assert aggregated.hole_recovery_plans == []
+    assert aggregated.range_load_reports == [report, report]
+
+
+def test_aggregate_tp_pipeline_registration_uses_earliest_failure():
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    rank0 = KVPipelinedRecoveryRegistration(
+        request_id="req",
+        pipeline_id="req",
+        expected_range=(0, 1280),
+        first_failed_range=(256, 512),
+        reserved_end=1280,
+    )
+    rank1 = KVPipelinedRecoveryRegistration(
+        request_id="req",
+        pipeline_id="req",
+        expected_range=(0, 1280),
+        first_failed_range=(768, 1024),
+        reserved_end=1280,
+    )
+
+    aggregated = aggregator.aggregate(
+        [
+            DummyModelRunnerOutput(pipeline_registrations=[rank0]),
+            DummyModelRunnerOutput(pipeline_registrations=[rank1]),
+        ]
+    ).kv_connector_output
+
+    assert aggregated.pipelined_recovery_registrations == [
+        KVPipelinedRecoveryRegistration(
+            request_id="req",
+            pipeline_id="req",
+            expected_range=(0, 1280),
+            first_failed_range=(256, 512),
+            reserved_end=1280,
+        )
+    ]

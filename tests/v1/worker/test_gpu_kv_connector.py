@@ -16,6 +16,7 @@ from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 def _make_connector(
     monkeypatch: pytest.MonkeyPatch,
     events: list[str],
+    extra_config: dict | None = None,
 ) -> ActiveKVConnector:
     backend = Mock()
     backend.handle_preemptions.side_effect = lambda _: events.append("handle")
@@ -38,6 +39,7 @@ def _make_connector(
         kv_connector="NixlConnector",
         kv_role="kv_consumer",
         kv_buffer_device="cpu",
+        kv_connector_extra_config=extra_config or {},
     )
     connector = ActiveKVConnector(  # type: ignore[arg-type]
         SimpleNamespace(kv_transfer_config=kv_config), {}
@@ -51,6 +53,7 @@ def _scheduler_output(has_sync_kv_loads: bool) -> SimpleNamespace:
         kv_connector_metadata=object(),
         finished_req_ids=set(),
         has_sync_kv_loads=has_sync_kv_loads,
+        profile_step_id=7,
     )
 
 
@@ -97,3 +100,43 @@ def test_no_forward_starts_deferred_load_once(monkeypatch: pytest.MonkeyPatch):
     connector.no_forward(_scheduler_output(False))  # type: ignore[arg-type]
 
     assert events == ["handle", "bind", "start", "clear"]
+
+
+def test_sync_load_failure_uses_tp_consensus_to_skip_forward(monkeypatch):
+    connector = _make_connector(monkeypatch, [], {"skip_failed_sync_forward": True})
+    connector.kv_connector.has_range_load_reports.return_value = True
+    connector.kv_connector.peek_sync_load_failed.return_value = True
+    fake_flag = SimpleNamespace(item=lambda: 1)
+    fake_group = Mock()
+    fake_group.all_reduce.return_value = fake_flag
+    monkeypatch.setattr(kv_connector_module, "get_tp_group", lambda: fake_group)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch, "tensor", lambda *_args, **_kwargs: fake_flag)
+
+    assert connector.should_skip_forward(_scheduler_output(True))
+    fake_group.all_reduce.assert_called_once_with(fake_flag)
+
+
+def test_normal_request_does_not_enter_tp_consensus(monkeypatch):
+    connector = _make_connector(monkeypatch, [])
+    connector.kv_connector.has_range_load_reports.return_value = True
+    get_tp_group = Mock()
+    monkeypatch.setattr(kv_connector_module, "get_tp_group", get_tp_group)
+
+    assert not connector.should_skip_forward(_scheduler_output(True))
+    get_tp_group.assert_not_called()
+
+
+def test_recovery_enabled_no_hole_checks_status_without_skipping(monkeypatch):
+    connector = _make_connector(monkeypatch, [], {"skip_failed_sync_forward": True})
+    connector.kv_connector.has_range_load_reports.return_value = True
+    connector.kv_connector.peek_sync_load_failed.return_value = False
+    fake_flag = SimpleNamespace(item=lambda: 0)
+    fake_group = Mock()
+    fake_group.all_reduce.return_value = fake_flag
+    monkeypatch.setattr(kv_connector_module, "get_tp_group", lambda: fake_group)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch, "tensor", lambda *_args, **_kwargs: fake_flag)
+
+    assert not connector.should_skip_forward(_scheduler_output(True))
+    fake_group.all_reduce.assert_called_once_with(fake_flag)

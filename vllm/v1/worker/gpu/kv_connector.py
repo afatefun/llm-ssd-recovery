@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+import time
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -11,11 +13,13 @@ from vllm.distributed.kv_transfer import (
     kv_transfer_state,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
     set_forward_context,
 )
+from vllm.logger import init_logger
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     KVConnectorOutput,
@@ -24,6 +28,8 @@ from vllm.v1.outputs import (
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
+
+logger = init_logger(__name__)
 
 
 class KVConnector:
@@ -43,10 +49,19 @@ class KVConnector:
     def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:
         return EMPTY_MODEL_RUNNER_OUTPUT
 
+    def should_skip_forward(self, scheduler_output: "SchedulerOutput") -> bool:
+        return False
+
     def set_disabled(self, disabled: bool) -> None:
         pass
 
     def reset_capture_state(self) -> None:
+        pass
+
+    def get_range_load_pipeline(self, request_id: str, pipeline_id: str):
+        return None
+
+    def cancel_range_load_pipeline(self, request_id: str, pipeline_id: str) -> None:
         pass
 
 
@@ -119,6 +134,16 @@ class ActiveKVConnector(KVConnector):
         )
         if get_hole_recovery_plans is not None:
             output.hole_recovery_plans = get_hole_recovery_plans()
+        get_range_load_reports = getattr(
+            self.kv_connector, "get_range_load_reports", None
+        )
+        if get_range_load_reports is not None:
+            output.range_load_reports = get_range_load_reports()
+        get_pipeline_registrations = getattr(
+            self.kv_connector, "get_pipelined_recovery_registrations", None
+        )
+        if get_pipeline_registrations is not None:
+            output.pipelined_recovery_registrations = get_pipeline_registrations()
         output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
         output.kv_cache_events = self.kv_connector.get_kv_connector_kv_cache_events()
         output.kv_connector_worker_meta = (
@@ -126,6 +151,51 @@ class ActiveKVConnector(KVConnector):
         )
         self.kv_connector.clear_connector_metadata()
         return output
+
+    def get_range_load_pipeline(self, request_id: str, pipeline_id: str):
+        method = getattr(self.kv_connector, "get_range_load_pipeline", None)
+        if not callable(method):
+            return None
+        return method(request_id, pipeline_id)
+
+    def cancel_range_load_pipeline(self, request_id: str, pipeline_id: str) -> None:
+        method = getattr(self.kv_connector, "cancel_range_load_pipeline", None)
+        if callable(method):
+            method(request_id, pipeline_id)
+
+    def should_skip_forward(self, scheduler_output: "SchedulerOutput") -> bool:
+        if self._disabled or not scheduler_output.has_sync_kv_loads:
+            return False
+        kv_config = self.vllm_config.kv_transfer_config
+        if kv_config is None or not kv_config.get_from_extra_config(
+            "skip_failed_sync_forward", False
+        ):
+            return False
+        has_reports = getattr(self.kv_connector, "has_range_load_reports", None)
+        if not callable(has_reports) or not has_reports():
+            return False
+        peek_failed = getattr(self.kv_connector, "peek_sync_load_failed", None)
+        local_failed = bool(peek_failed()) if callable(peek_failed) else False
+        check_start_ns = time.perf_counter_ns()
+        flag = torch.tensor(
+            [int(local_failed)], dtype=torch.int32, device=torch.cuda.current_device()
+        )
+        global_failed = bool(get_tp_group().all_reduce(flag).item())
+        if os.getenv("KV_HOLE_PROFILE") == "1":
+            logger.info(
+                "KV_HOLE_LOAD_STATUS step_id=%s tp_rank=%s "
+                "load_status_check_us=%.3f failed=%s",
+                scheduler_output.profile_step_id,
+                get_tp_group().rank_in_group,
+                (time.perf_counter_ns() - check_start_ns) / 1000,
+                global_failed,
+            )
+        if global_failed:
+            logger.info(
+                "KV_HOLE_RECOVERY initial_forward_skipped step_id=%s",
+                scheduler_output.profile_step_id,
+            )
+        return global_failed
 
     def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:
         if self._disabled:

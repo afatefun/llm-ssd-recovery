@@ -279,6 +279,40 @@ class KVHoleRecoveryPlan:
 
 
 @dataclass
+class KVRangeLoadReport:
+    """Compact per-rank result of a synchronous external-KV load."""
+
+    request_id: str
+    expected_range: tuple[int, int]
+    loaded_ranges: list[tuple[int, int]] = field(default_factory=list)
+    failed_ranges: list[tuple[int, int]] = field(default_factory=list)
+    recoverable_end: int = 0
+
+
+@dataclass
+class KVPipelinedRecoveryRegistration:
+    """Worker-local streaming load failure promoted to scheduler state."""
+
+    request_id: str
+    pipeline_id: str
+    expected_range: tuple[int, int]
+    first_failed_range: tuple[int, int]
+    reserved_end: int
+
+
+@dataclass
+class KVPipelinedRecoveryCompletion:
+    """Actual ranges committed by an atomic pipelined recovery step."""
+
+    execution_id: int
+    holes: list[tuple[int, int]] = field(default_factory=list)
+    loaded_ranges: list[tuple[int, int]] = field(default_factory=list)
+    recoverable_end: int = 0
+    recomputed_tokens: int = 0
+    group_count: int = 0
+
+
+@dataclass
 class KVConnectorOutput:
     # [req_ids]
     finished_sending: set[str] | None = None
@@ -295,6 +329,11 @@ class KVConnectorOutput:
     # Non-contiguous KV loads where later ranges were loaded successfully
     # but earlier ranges must be recomputed before they can be used.
     hole_recovery_plans: list[KVHoleRecoveryPlan] = field(default_factory=list)
+    # Per-rank reports used to form one TP-consistent recovery plan.
+    range_load_reports: list[KVRangeLoadReport] = field(default_factory=list)
+    pipelined_recovery_registrations: list[KVPipelinedRecoveryRegistration] = field(
+        default_factory=list
+    )
     # Configuration describing how many finished sending/receiving
     # notifications should be expected for each request. This allows
     # handshake-based connectors like Nixl to update the KVOutputAggregator.
@@ -311,6 +350,8 @@ class KVConnectorOutput:
             and not self.invalid_block_ids
             and not self.failed_recving
             and not self.hole_recovery_plans
+            and not self.range_load_reports
+            and not self.pipelined_recovery_registrations
             and not self.kv_connector_worker_meta
         )
 
@@ -363,6 +404,19 @@ class ModelRunnerOutput:
 
     kv_connector_output: KVConnectorOutput | None = None
 
+    # Atomic ranged-prefill transaction acknowledgements.
+    ranged_prefill_completed: dict[str, int] = field(default_factory=dict)
+    ranged_prefill_rejected: dict[str, str] = field(default_factory=dict)
+    pipelined_prefill_completed: dict[str, KVPipelinedRecoveryCompletion] = field(
+        default_factory=dict
+    )
+
+    # Requests whose scheduled work was not executed because a synchronous
+    # KV-load failure caused the whole TP batch to skip model forward.  This
+    # is batch-scoped: requests other than the one with the failed load must
+    # also be rolled back by the scheduler and retried.
+    forward_skipped_req_ids: set[str] = field(default_factory=set)
+
     ec_connector_output: ECConnectorOutput | None = None
 
     # req_id -> num_nans_in_logits
@@ -388,14 +442,21 @@ class ModelRunnerOutput:
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,
+        forward_skipped_req_ids: set[str] | None = None,
     ) -> "ModelRunnerOutput":
         """Return ModelRunnerOutput containing the provided KVConnectorOutput,
         otherwise empty. Returns None if kv_connector_output is passed as None.
         """
         if kv_connector_output is None or kv_connector_output.is_empty():
-            return EMPTY_MODEL_RUNNER_OUTPUT
+            if not forward_skipped_req_ids:
+                return EMPTY_MODEL_RUNNER_OUTPUT
+            output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
+            output.forward_skipped_req_ids = forward_skipped_req_ids
+            return output
         output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
         output.kv_connector_output = kv_connector_output
+        if forward_skipped_req_ids:
+            output.forward_skipped_req_ids = forward_skipped_req_ids
         return output
 
     @staticmethod
