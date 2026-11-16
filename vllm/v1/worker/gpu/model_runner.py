@@ -39,7 +39,10 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
     get_tp_group,
 )
-from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    set_forward_context,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
@@ -146,6 +149,7 @@ from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.ranged_recovery import (
     KVRangeReadiness,
+    PipelinedRecoveryProgress,
     RangedForwardImplementation,
     generic_ranged_forward_support_error,
     get_requested_ranged_forward_implementation,
@@ -363,6 +367,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # KV Connector if configured.
         self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
+        self._pipelined_recovery_progress: dict[
+            tuple[str, str], PipelinedRecoveryProgress
+        ] = {}
 
         # For transferring state from execute_model to subsequent sample_tokens call.
         self.execute_model_state: ExecuteModelState | None = None
@@ -1128,6 +1135,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> ModelRunnerOutput:
         plans = scheduler_output.ranged_prefill_plans
         assert plans, "ranged recovery step must contain at least one plan"
+        assert not set(scheduler_output.num_scheduled_tokens).difference(plans), (
+            "ranged recovery and normal requests must use separate scheduler steps"
+        )
         if any(plan.pipeline_id is not None for plan in plans.values()):
             return self._execute_pipelined_prefill(scheduler_output)
         req_ids = list(plans)
@@ -1396,6 +1406,87 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             },
         )
 
+    def _run_generic_pipeline_batch(
+        self,
+        groups: list[tuple[int, list[tuple[int, int]], int, int]],
+    ) -> tuple[int, int]:
+        """Run one dependency round containing groups from several requests."""
+        kernel_block_size = self.block_tables.kernel_block_sizes[0]
+        position_parts: list[torch.Tensor] = []
+        input_id_parts: list[torch.Tensor] = []
+        slot_mapping_parts: list[torch.Tensor] = []
+        block_table_rows: list[torch.Tensor] = []
+        query_lengths: list[int] = []
+        seq_len_values: list[int] = []
+        max_group_size = 1
+        max_num_blocks = max(
+            (recoverable_end + kernel_block_size - 1) // kernel_block_size
+            for _, _, recoverable_end, _ in groups
+        )
+        for req_idx, ranges, recoverable_end, group_size in groups:
+            max_group_size = max(max_group_size, group_size)
+            source_table = self.block_tables.block_tables[0].gpu[
+                req_idx, :max_num_blocks
+            ]
+            for start, end in ranges:
+                range_positions = torch.arange(
+                    start, end, dtype=torch.long, device=self.device
+                )
+                position_parts.append(range_positions)
+                input_id_parts.append(
+                    self.req_states.all_token_ids.gpu[req_idx, range_positions].long()
+                )
+                token_block_indices = torch.div(
+                    range_positions, kernel_block_size, rounding_mode="floor"
+                )
+                slot_mapping_parts.append(
+                    (
+                        source_table[token_block_indices] * kernel_block_size
+                        + range_positions.remainder(kernel_block_size)
+                    ).to(torch.int64)
+                )
+                block_table_rows.append(source_table)
+                query_lengths.append(end - start)
+                seq_len_values.append(end)
+
+        positions = torch.cat(position_parts)
+        input_ids = torch.cat(input_id_parts)
+        slot_mapping = torch.cat(slot_mapping_parts)
+        query_start_loc = torch.tensor(
+            [0, *np.cumsum(query_lengths).tolist()],
+            dtype=torch.int32,
+            device=self.device,
+        )
+        seq_lens = torch.tensor(seq_len_values, dtype=torch.int32, device=self.device)
+        total_tokens = sum(query_lengths)
+        attn_metadata = FlashAttentionMetadata(
+            num_actual_tokens=total_tokens,
+            max_query_len=max(query_lengths),
+            query_start_loc=query_start_loc,
+            max_seq_len=int(seq_lens.max().item()),
+            seq_lens=seq_lens,
+            block_table=torch.stack(block_table_rows).contiguous(),
+            slot_mapping=slot_mapping,
+            use_cascade=False,
+            common_prefix_len=0,
+            cu_prefix_query_lens=None,
+            prefix_kv_lens=None,
+            suffix_kv_lens=None,
+        )
+        start_ns = time.perf_counter_ns()
+        with set_generic_ranged_forward_context(
+            self.vllm_config,
+            attn_metadata,
+            slot_mapping,
+            total_tokens,
+            max_group_size,
+        ):
+            self.model(input_ids=input_ids, positions=positions)
+        done = torch.cuda.Event()
+        done.record()
+        done.synchronize()
+        return start_ns, time.perf_counter_ns()
+
     def _run_generic_pipeline_group(
         self,
         req_idx: int,
@@ -1485,6 +1576,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """Overlap per-chunk LocalDisk reads/copies with generic hole forward."""
         plans = scheduler_output.ranged_prefill_plans
         req_ids = list(plans)
+        if len(plans) > 1 or any(
+            plan.pipeline_slice_group_budget > 0
+            or plan.pipeline_slice_token_budget > 0
+            for plan in plans.values()
+        ):
+            return self._execute_sliced_pipelined_prefill(scheduler_output)
         rejection = None
         if len(plans) != 1:
             rejection = "pipelined recovery currently supports one request per step"
@@ -1724,6 +1821,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.cancel_range_load_pipeline(req_id, plan.pipeline_id)
             raise
 
+        self._refresh_repair_slot_mapping(req_id, pipeline)
+        self.kv_connector.store_repaired_kv(
+            req_id,
+            plan.pipeline_id,
+            plan.execution_id,
+            holes,
+        )
         self.kv_connector.finish_forward()
         kv_output = self.kv_connector.post_forward(
             scheduler_output.finished_req_ids, wait_for_save=False
@@ -1741,6 +1845,490 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampled_token_ids=[],
             kv_connector_output=kv_output,
             pipelined_prefill_completed={req_id: completion},
+        )
+
+    def _refresh_repair_slot_mapping(
+        self, req_id: str, pipeline: Any
+    ) -> None:
+        transfer_kwargs = getattr(pipeline, "transfer_kwargs", None)
+        if not isinstance(transfer_kwargs, dict):
+            return
+        frozen_slots = transfer_kwargs.get("slot_mapping")
+        if not isinstance(frozen_slots, torch.Tensor):
+            return
+        req_idx = self.req_states.req_id_to_index[req_id]
+        source = self.block_tables.block_tables[0].gpu[req_idx]
+        positions = torch.arange(frozen_slots.numel(), device=self.device)
+        block_size = self.kv_cache_config.kv_cache_groups[
+            0
+        ].kv_cache_spec.block_size
+        current_slots = (
+            source[positions // block_size] * block_size
+            + positions.remainder(block_size)
+        ).to(frozen_slots.dtype)
+        mismatch = not torch.equal(
+            frozen_slots.to(current_slots.device), current_slots
+        )
+        logger.info(
+            "KV_HOLE_SOURCE_MAPPING request_id=%s status=%s tokens=%d tp_rank=%d",
+            req_id,
+            "mismatch_refreshed" if mismatch else "stable",
+            current_slots.numel(),
+            get_tp_group().rank_in_group,
+        )
+        transfer_kwargs["slot_mapping"] = current_slots.clone()
+
+    @staticmethod
+    def _pipeline_state_value(state: Any) -> str:
+        return str(getattr(state, "value", state))
+
+    def _poll_pipelined_recovery_group(
+        self,
+        progress: PipelinedRecoveryProgress,
+        token_budget: int,
+    ) -> tuple[str, list[int], int | None]:
+        """Poll one dependency-ready hole group without blocking."""
+        pipeline = progress.pipeline
+        pipeline.poll_copy_completions()
+        while progress.scan_index < len(pipeline.chunks):
+            index = progress.scan_index
+            local_state = self._pipeline_state_value(pipeline.poll_read(index))
+            flags = torch.tensor(
+                [
+                    int(local_state == "reading"),
+                    int(local_state == "read_failed"),
+                ],
+                dtype=torch.int32,
+                device=self.device,
+            )
+            global_flags = get_tp_group().all_reduce(flags)
+            if int(global_flags[0].item()):
+                return "io_pending_read", [], index
+            if int(global_flags[1].item()):
+                local_ready = pipeline.mark_recompute_required_nowait(index)
+                copy_flags = torch.tensor(
+                    [int(not local_ready)], dtype=torch.int32, device=self.device
+                )
+                if int(get_tp_group().all_reduce(copy_flags)[0].item()):
+                    return "io_pending_copy", [], index
+                progress.scan_index += 1
+                progress.pending_tail_holes.append(index)
+                continue
+
+            progress.scan_index += 1
+            progress.loaded_indices.append(index)
+            pipeline.submit_all_cpu_ready(
+                limit=min(
+                    len(pipeline.chunks),
+                    index + progress.group_size * 2 + 1,
+                )
+            )
+            if progress.pending_tail_holes:
+                progress.promote_pending_tail_holes()
+            if len(progress.ready_holes) >= progress.group_size:
+                break
+
+        if progress.scan_index >= len(pipeline.chunks):
+            progress.promote_pending_tail_holes()
+
+        candidate: list[int] = []
+        take = min(progress.group_size, len(progress.ready_holes))
+        while take > 0:
+            proposed = progress.ready_holes[:take]
+            proposed_tokens = sum(
+                pipeline.chunks[index].end - pipeline.chunks[index].start
+                for index in proposed
+            )
+            if proposed_tokens <= token_budget:
+                candidate = list(proposed)
+                break
+            take -= 1
+
+        dependency_end = (
+            max(pipeline.chunks[index].start for index in candidate)
+            if candidate
+            else pipeline.chunks[-1].end
+        )
+        local_pending_copy: int | None = None
+        for index in progress.loaded_indices:
+            if pipeline.chunks[index].end > dependency_end:
+                continue
+            state = self._pipeline_state_value(pipeline.poll_read(index))
+            if state == "cpu_ready":
+                pipeline.submit_copy((index,))
+                state = self._pipeline_state_value(pipeline.poll_read(index))
+            if state in {"reading", "cpu_ready", "gpu_copying"}:
+                local_pending_copy = index
+                break
+        copy_flags = torch.tensor(
+            [int(local_pending_copy is not None)],
+            dtype=torch.int32,
+            device=self.device,
+        )
+        if int(get_tp_group().all_reduce(copy_flags)[0].item()):
+            return "io_pending_copy", [], local_pending_copy
+        return "compute_ready", candidate, None
+
+    def _wait_for_pipelined_recovery_group(
+        self,
+        progress: PipelinedRecoveryProgress,
+        token_budget: int,
+        req_id: str,
+    ) -> tuple[str, list[int], int | None]:
+        started = time.perf_counter_ns()
+        status, indices, pending_index = self._poll_pipelined_recovery_group(
+            progress, token_budget
+        )
+        initial_status = status
+        while status.startswith("io_pending"):
+            wait_started = time.perf_counter_ns()
+            if pending_index is not None:
+                if status == "io_pending_read":
+                    progress.pipeline.wait_read(pending_index)
+                    progress.wait_read_ns += time.perf_counter_ns() - wait_started
+                else:
+                    progress.pipeline.wait_copy(pending_index)
+                    progress.wait_copy_ns += time.perf_counter_ns() - wait_started
+            else:
+                time.sleep(0.0001)
+            status, indices, pending_index = self._poll_pipelined_recovery_group(
+                progress, token_budget
+            )
+        logger.info(
+            "KV_HOLE_IO_BLOCKING_WAIT request_id=%s initial_stage=%s "
+            "wait_ms=%.3f timestamp=%.9f",
+            req_id,
+            initial_status,
+            (time.perf_counter_ns() - started) / 1e6,
+            time.monotonic(),
+        )
+        return status, indices, pending_index
+
+    def _poll_active_pipelined_recovery_readiness(self) -> dict[str, str]:
+        hints: dict[str, str] = {}
+        progress_store = getattr(self, "_pipelined_recovery_progress", {})
+        for key in sorted(progress_store):
+            progress = progress_store[key]
+            poll_started = time.perf_counter_ns()
+            status, _indices, _pending = self._poll_pipelined_recovery_group(
+                progress, 1 << 60
+            )
+            poll_us = (time.perf_counter_ns() - poll_started) / 1e3
+            hints[progress.request_id] = status
+            logger.info(
+                "KV_HOLE_PIPELINE_READINESS request_id=%s slice_index=%d "
+                "status=%s source=normal_forward tp_rank=%d poll_us=%.3f "
+                "timestamp=%.9f",
+                progress.request_id,
+                progress.slice_index,
+                status,
+                get_tp_group().rank_in_group,
+                poll_us,
+                time.monotonic(),
+            )
+        return hints
+
+    def _execute_sliced_pipelined_prefill(
+        self, scheduler_output: SchedulerOutput
+    ) -> ModelRunnerOutput:
+        """Execute bounded streaming-recovery slices for several requests."""
+        plans = scheduler_output.ranged_prefill_plans
+        req_ids = list(plans)
+        rejected: dict[str, str] = {}
+        active: list[str] = []
+        progress_by_req: dict[str, PipelinedRecoveryProgress] = {}
+        progress_store = getattr(self, "_pipelined_recovery_progress", None)
+        if progress_store is None:
+            progress_store = self._pipelined_recovery_progress = {}
+
+        support_error = generic_ranged_forward_support_error(
+            self.model, getattr(self, "vllm_config", None)
+        )
+        common_rejection = None
+        if support_error is not None:
+            common_rejection = f"generic ranged forward: {support_error}"
+        elif self.parallel_config.pipeline_parallel_size != 1:
+            common_rejection = "pipeline parallelism is unsupported"
+        elif self.dcp_size != 1:
+            common_rejection = "decode context parallelism is unsupported"
+        elif self.lora_config is not None or self.speculative_config is not None:
+            common_rejection = "LoRA/speculative decoding is unsupported"
+        elif len(self.block_tables.block_tables) != 1:
+            common_rejection = "hybrid or multi-group KV cache is unsupported"
+
+        for req_id in req_ids:
+            plan = plans[req_id]
+            reason = common_rejection
+            if reason is None and plan.pipeline_id is None:
+                reason = "missing range-load pipeline id"
+            if reason is None and req_id not in self.req_states.req_id_to_index:
+                reason = "pipelined request state is missing"
+            pipeline = None
+            if reason is None:
+                assert plan.pipeline_id is not None
+                key = (req_id, plan.pipeline_id)
+                progress = progress_store.get(key)
+                if progress is None:
+                    pipeline = self.kv_connector.get_range_load_pipeline(
+                        req_id, plan.pipeline_id
+                    )
+                    if pipeline is None:
+                        reason = "range-load pipeline was lost"
+                    else:
+                        progress = PipelinedRecoveryProgress(
+                            request_id=req_id,
+                            pipeline_id=plan.pipeline_id,
+                            pipeline=pipeline,
+                            group_size=plan.group_size,
+                            recoverable_end=plan.recoverable_end,
+                        )
+                        progress_store[key] = progress
+                if progress is not None:
+                    if progress.slice_index != plan.pipeline_slice_index:
+                        reason = (
+                            "pipeline slice index mismatch: worker="
+                            f"{progress.slice_index}, scheduler="
+                            f"{plan.pipeline_slice_index}"
+                        )
+                    else:
+                        progress_by_req[req_id] = progress
+            if reason is not None:
+                rejected[req_id] = reason
+                if plan.pipeline_id is not None:
+                    self.kv_connector.cancel_range_load_pipeline(
+                        req_id, plan.pipeline_id
+                    )
+                    progress_store.pop((req_id, plan.pipeline_id), None)
+            else:
+                active.append(req_id)
+
+        if not active:
+            return ModelRunnerOutput(
+                req_ids=req_ids,
+                req_id_to_index={req_id: index for index, req_id in enumerate(req_ids)},
+                sampled_token_ids=[],
+                ranged_prefill_rejected=rejected,
+            )
+
+        req_indices = [self.req_states.req_id_to_index[req_id] for req_id in active]
+        self.kv_connector.pre_forward(
+            scheduler_output=scheduler_output,
+            request_state_indices=torch.tensor(
+                req_indices, dtype=torch.int32, device=self.device
+            ),
+            request_ids=active,
+            num_tokens=sum(plans[req_id].num_tokens for req_id in active),
+        )
+        slice_holes: dict[str, list[tuple[int, int]]] = {
+            req_id: [] for req_id in active
+        }
+        slice_tokens = dict.fromkeys(active, 0)
+        slice_groups = dict.fromkeys(active, 0)
+        readiness = dict.fromkeys(active, "unknown")
+        rounds = 0
+
+        def next_group(req_id: str) -> list[int]:
+            progress = progress_by_req[req_id]
+            plan = plans[req_id]
+            remaining_tokens = plan.pipeline_slice_token_budget - slice_tokens[req_id]
+            if plan.pipeline_slice_token_budget <= 0:
+                remaining_tokens = plan.num_tokens - slice_tokens[req_id]
+            poll_started = time.perf_counter_ns()
+            if plan.allow_io_defer:
+                status, indices, _pending = self._poll_pipelined_recovery_group(
+                    progress, remaining_tokens
+                )
+            else:
+                status, indices, _pending = (
+                    self._wait_for_pipelined_recovery_group(
+                        progress, remaining_tokens, req_id
+                    )
+                )
+            poll_us = (time.perf_counter_ns() - poll_started) / 1e3
+            readiness[req_id] = status
+            if indices:
+                assert progress.ready_holes[: len(indices)] == indices
+                del progress.ready_holes[: len(indices)]
+            logger.info(
+                "KV_HOLE_PIPELINE_READINESS request_id=%s slice_index=%d "
+                "status=%s source=recovery_step tp_rank=%d poll_us=%.3f "
+                "timestamp=%.9f",
+                req_id,
+                progress.slice_index,
+                status,
+                get_tp_group().rank_in_group,
+                poll_us,
+                time.monotonic(),
+            )
+            return indices
+
+        max_rounds = max(
+            plans[req_id].pipeline_slice_group_budget or 1 for req_id in active
+        )
+        try:
+            for _round in range(max_rounds):
+                batch: list[tuple[int, list[tuple[int, int]], int, int]] = []
+                batch_meta: list[tuple[str, list[int], list[tuple[int, int]]]] = []
+                for req_id in active:
+                    plan = plans[req_id]
+                    if slice_groups[req_id] >= (
+                        plan.pipeline_slice_group_budget or 1
+                    ):
+                        continue
+                    indices = next_group(req_id)
+                    if not indices:
+                        continue
+                    progress = progress_by_req[req_id]
+                    ranges = [
+                        (
+                            progress.pipeline.chunks[index].start,
+                            progress.pipeline.chunks[index].end,
+                        )
+                        for index in indices
+                    ]
+                    batch.append(
+                        (
+                            self.req_states.req_id_to_index[req_id],
+                            ranges,
+                            plan.recoverable_end,
+                            plan.group_size,
+                        )
+                    )
+                    batch_meta.append((req_id, indices, ranges))
+                if not batch:
+                    break
+                start_ns, end_ns = self._run_generic_pipeline_batch(batch)
+                rounds += 1
+                for req_id, indices, ranges in batch_meta:
+                    progress = progress_by_req[req_id]
+                    progress.pipeline.poll_copy_completions()
+                    progress.pipeline.record_forward(start_ns, end_ns)
+                    progress.pipeline.mark_consumed(indices)
+                    tokens = sum(end - start for start, end in ranges)
+                    slice_holes[req_id].extend(ranges)
+                    slice_tokens[req_id] += tokens
+                    slice_groups[req_id] += 1
+                    progress.recomputed_tokens += tokens
+                    progress.group_count += 1
+        except Exception:
+            for req_id in active:
+                plan = plans[req_id]
+                assert plan.pipeline_id is not None
+                self.kv_connector.cancel_range_load_pipeline(
+                    req_id, plan.pipeline_id
+                )
+                progress_store.pop((req_id, plan.pipeline_id), None)
+            raise
+
+        completions: dict[str, KVPipelinedRecoveryCompletion] = {}
+        has_counter_write = False
+        for req_id in active:
+            plan = plans[req_id]
+            progress = progress_by_req[req_id]
+            pipeline = progress.pipeline
+            if slice_groups[req_id]:
+                next_budget = plan.pipeline_slice_token_budget or plan.num_tokens
+                next_status, _next_indices, _pending = (
+                    self._poll_pipelined_recovery_group(progress, next_budget)
+                )
+                readiness[req_id] = next_status
+            final = (
+                readiness[req_id] == "compute_ready"
+                and
+                progress.scan_index >= len(pipeline.chunks)
+                and not progress.ready_holes
+            )
+            io_pending = (
+                not slice_groups[req_id]
+                and readiness[req_id].startswith("io_pending")
+            )
+            recoverable_end: int | None = None
+            loaded_ranges: list[tuple[int, int]] = []
+            if final:
+                recoverable_end = pipeline.chunks[-1].end
+                usable_loaded = [
+                    index
+                    for index in progress.loaded_indices
+                    if pipeline.chunks[index].end <= recoverable_end
+                ]
+                for index in usable_loaded:
+                    start = pipeline.chunks[index].start
+                    end = pipeline.chunks[index].end
+                    if progress.holes and end <= progress.holes[0][0]:
+                        continue
+                    if loaded_ranges and loaded_ranges[-1][1] == start:
+                        loaded_ranges[-1] = (loaded_ranges[-1][0], end)
+                    else:
+                        loaded_ranges.append((start, end))
+
+            if slice_holes[req_id]:
+                assert plan.pipeline_id is not None
+                self._refresh_repair_slot_mapping(req_id, pipeline)
+                self.kv_connector.store_repaired_kv(
+                    req_id,
+                    plan.pipeline_id,
+                    plan.execution_id,
+                    slice_holes[req_id],
+                )
+            completions[req_id] = KVPipelinedRecoveryCompletion(
+                execution_id=plan.execution_id,
+                holes=list(progress.holes),
+                loaded_ranges=loaded_ranges,
+                recoverable_end=recoverable_end,
+                recomputed_tokens=progress.recomputed_tokens,
+                group_count=progress.group_count,
+                is_final_slice=final,
+                slice_index=progress.slice_index,
+                slice_holes=list(slice_holes[req_id]),
+                slice_recomputed_tokens=slice_tokens[req_id],
+                slice_group_count=slice_groups[req_id],
+                io_pending=io_pending,
+                pending_stage=(readiness[req_id] if io_pending else None),
+                next_readiness=readiness[req_id],
+            )
+            if final:
+                assert plan.pipeline_id is not None
+                self.kv_connector.cancel_range_load_pipeline(
+                    req_id, plan.pipeline_id
+                )
+                progress_store.pop((req_id, plan.pipeline_id), None)
+                req_idx = self.req_states.req_id_to_index[req_id]
+                assert recoverable_end is not None
+                self.req_states.num_computed_tokens_np[req_idx] = recoverable_end
+                self.req_states.num_computed_prefill_tokens[req_idx] = min(
+                    recoverable_end,
+                    int(self.req_states.prefill_len.np[req_idx]),
+                )
+                self.req_states.num_computed_tokens.stage_write_elem(
+                    req_idx, recoverable_end
+                )
+                has_counter_write = True
+            elif not io_pending:
+                progress.slice_index += 1
+
+        if has_counter_write:
+            self.req_states.num_computed_tokens.apply_write()
+        self.kv_connector.finish_forward()
+        kv_output = self.kv_connector.post_forward(
+            scheduler_output.finished_req_ids, wait_for_save=False
+        )
+        logger.info(
+            "KV_HOLE_RECOVERY_BATCH step_id=%s request_count=%d "
+            "request_ids=%s reserved_tokens=%d actual_tokens=%d rounds=%d",
+            scheduler_output.profile_step_id,
+            len(active),
+            active,
+            sum(plans[req_id].num_tokens for req_id in active),
+            sum(slice_tokens.values()),
+            rounds,
+        )
+        return ModelRunnerOutput(
+            req_ids=req_ids,
+            req_id_to_index={req_id: index for index, req_id in enumerate(req_ids)},
+            sampled_token_ids=[],
+            kv_connector_output=kv_output,
+            ranged_prefill_rejected=rejected,
+            pipelined_prefill_completed=completions,
         )
 
     def update_pp_decode_requests(self):
@@ -2354,7 +2942,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
-                self.ubatch_runner is not None and not skip_attn_for_dummy_run
+                self.ubatch_runner is not None
+                and not skip_attn_for_dummy_run
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
         )
@@ -2480,7 +3069,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # indices from the previous real batch.
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
-
         input_ids = input_batch.input_ids
         inputs_embeds = None
         ec_connector_output = None
@@ -2593,8 +3181,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 forward_cuda_end.record()
         else:
             # For piecewise and eager mode, just call model().
+            forward_num_tokens = input_batch.num_tokens_after_padding
             batch_descriptor = BatchDescriptor(
-                num_tokens=input_batch.num_tokens_after_padding,
+                num_tokens=forward_num_tokens,
                 has_lora=self.lora_config is not None,
                 num_active_loras=batch_desc.num_active_loras,
             )
@@ -2602,7 +3191,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             with set_forward_context(
                 attn_metadata,
                 self.vllm_config,
-                num_tokens=input_batch.num_tokens_after_padding,
+                num_tokens=forward_num_tokens,
                 cudagraph_runtime_mode=batch_desc.cg_mode,
                 num_tokens_across_dp=(
                     dp_sync.num_tokens_across_dp if dp_sync is not None else None
@@ -2646,7 +3235,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
                 if forward_cuda_end is not None:
                     forward_cuda_end.record()
-
         self.kv_connector.finish_forward()
 
         if self.is_last_pp_rank:
@@ -2701,6 +3289,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             routed_experts=routed_experts,
             cudagraph_stats=cudagraph_stats,
             kv_hole_profile_state=kv_hole_profile_state,
+            pipelined_prefill_completed={},
         )
 
         if not self.is_last_pp_rank:
@@ -2732,6 +3321,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         routed_experts = self.execute_model_state.routed_experts
         cudagraph_stats = self.execute_model_state.cudagraph_stats
         kv_hole_profile_state = self.execute_model_state.kv_hole_profile_state
+        pipelined_prefill_completed = (
+            self.execute_model_state.pipelined_prefill_completed
+        )
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -2798,6 +3390,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampled_token_ids=None,  # type: ignore
             prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
             cudagraph_stats=cudagraph_stats,
+            pipelined_prefill_completed=pipelined_prefill_completed,
+            pipelined_recovery_readiness=(
+                self._poll_active_pipelined_recovery_readiness()
+            ),
         )
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
@@ -3066,6 +3662,7 @@ class ExecuteModelState(NamedTuple):
     routed_experts: RoutedExpertsTensors | None
     cudagraph_stats: CUDAGraphStat | None
     kv_hole_profile_state: "KVHoleProfileState | None"
+    pipelined_prefill_completed: dict[str, KVPipelinedRecoveryCompletion]
 
 
 class KVHoleProfileState(NamedTuple):

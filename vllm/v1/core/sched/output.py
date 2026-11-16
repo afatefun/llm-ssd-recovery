@@ -146,6 +146,16 @@ class KVRangedPrefillPlan:
     range_groups_override: tuple[tuple[tuple[int, int], ...], ...] = ()
     pipeline_id: str | None = None
     reserved_num_tokens: int = 0
+    # Streaming pipelines discover their full hole layout on the worker. These
+    # limits bound one scheduler-owned slice without changing the legacy
+    # drain-to-completion behavior when both values are zero.
+    pipeline_slice_index: int = 0
+    pipeline_slice_group_budget: int = 0
+    pipeline_slice_token_budget: int = 0
+    # Permit the worker to acknowledge an I/O-pending slice without blocking.
+    # This is enabled only when the scheduler has decode work that can occupy
+    # the resulting I/O window.
+    allow_io_defer: bool = False
 
     @property
     def num_tokens(self) -> int:
@@ -305,8 +315,14 @@ class SchedulerOutput:
     # Unlike preemption, this does not release scheduler-owned KV blocks.
     model_runner_reset_req_ids: set[str] = field(default_factory=set)
 
-    # Atomic sparse/ranged prefills. These steps are isolated from normal work.
+    # Atomic sparse/ranged prefills, isolated from normal model forwards.
     ranged_prefill_plans: dict[str, KVRangedPrefillPlan] = field(default_factory=dict)
+
+    # Recovery/normal interleave lane selected for this scheduler step.  This
+    # is observability metadata only: workers continue to infer execution from
+    # ranged_prefill_plans and num_scheduled_tokens, which remain disjoint.
+    recovery_schedule_lane: str | None = None
+    recovery_queue_depth: int = 0
 
     # Whether any of the scheduled requests use structured output.
     # Set only in async scheduling case.

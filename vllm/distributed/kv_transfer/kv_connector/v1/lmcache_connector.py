@@ -276,6 +276,18 @@ class LMCacheConnectorV1(KVConnectorBase_V1):
         if callable(method):
             method(request_id, pipeline_id)
 
+    def store_repaired_kv(
+        self,
+        request_id: str,
+        pipeline_id: str,
+        execution_id: int,
+        ranges: list[tuple[int, int]],
+    ) -> None:
+        """Queue reconstructed hole ranges for SSD replacement when supported."""
+        method = getattr(self._lmcache_engine, "store_repaired_kv", None)
+        if callable(method):
+            method(request_id, pipeline_id, execution_id, ranges)
+
     def get_kv_connector_kv_cache_events(self) -> LMCacheKVEvents | None:
         """
         Get the KV connector kv cache events collected during the last interval.

@@ -64,6 +64,15 @@ class KVConnector:
     def cancel_range_load_pipeline(self, request_id: str, pipeline_id: str) -> None:
         pass
 
+    def store_repaired_kv(
+        self,
+        request_id: str,
+        pipeline_id: str,
+        execution_id: int,
+        ranges: list[tuple[int, int]],
+    ) -> None:
+        pass
+
 
 class ActiveKVConnector(KVConnector):
     def __init__(
@@ -162,6 +171,17 @@ class ActiveKVConnector(KVConnector):
         method = getattr(self.kv_connector, "cancel_range_load_pipeline", None)
         if callable(method):
             method(request_id, pipeline_id)
+
+    def store_repaired_kv(
+        self,
+        request_id: str,
+        pipeline_id: str,
+        execution_id: int,
+        ranges: list[tuple[int, int]],
+    ) -> None:
+        method = getattr(self.kv_connector, "store_repaired_kv", None)
+        if callable(method):
+            method(request_id, pipeline_id, execution_id, ranges)
 
     def should_skip_forward(self, scheduler_output: "SchedulerOutput") -> bool:
         if self._disabled or not scheduler_output.has_sync_kv_loads:

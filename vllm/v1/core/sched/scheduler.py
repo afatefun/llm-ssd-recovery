@@ -94,6 +94,8 @@ class _KVRangedRecoveryState:
     in_flight_execution_id: int | None = None
     pipeline_id: str | None = None
     first_hole_start: int = 0
+    readiness: str = "unknown"
+    readiness_updated_at: float = 0.0
 
 
 class Scheduler(SchedulerInterface):
@@ -251,6 +253,19 @@ class Scheduler(SchedulerInterface):
         self._ranged_recovery_enabled = False
         self._pipelined_recovery_enabled = False
         self._ranged_recovery_group_size = 4
+        self._pipelined_recovery_max_batch_requests = 1
+        self._pipelined_recovery_slice_groups = 0
+        self._pipelined_recovery_slice_tokens = 0
+        self._kv_hole_recovery_interleave_normal = False
+        self._kv_hole_recovery_normal_relief_mode = "decode_only"
+        self._kv_hole_recovery_max_consecutive_slices = 1
+        self._kv_hole_recovery_max_normal_relief_steps = 1
+        self._kv_hole_recovery_consecutive_slices = 0
+        self._kv_hole_recovery_consecutive_relief_steps = 0
+        self._kv_hole_recovery_io_decode_relief = False
+        self._kv_hole_recovery_io_relief_mode = "decode_only"
+        self._kv_hole_recovery_io_relief_max_steps = 0
+        self._kv_hole_recovery_io_relief_steps = 0
         if kv_transfer_config is not None:
             recovery_execution = kv_transfer_config.get_from_extra_config(
                 "kv_hole_recovery_execution", "sequential"
@@ -270,6 +285,92 @@ class Scheduler(SchedulerInterface):
                     )
                 ),
             )
+            self._pipelined_recovery_max_batch_requests = max(
+                1,
+                int(
+                    kv_transfer_config.get_from_extra_config(
+                        "kv_hole_recovery_pipeline_max_batch_requests", 1
+                    )
+                ),
+            )
+            self._pipelined_recovery_slice_groups = max(
+                0,
+                int(
+                    kv_transfer_config.get_from_extra_config(
+                        "kv_hole_recovery_pipeline_slice_groups", 0
+                    )
+                ),
+            )
+            self._pipelined_recovery_slice_tokens = max(
+                0,
+                int(
+                    kv_transfer_config.get_from_extra_config(
+                        "kv_hole_recovery_pipeline_slice_tokens", 0
+                    )
+                ),
+            )
+            self._kv_hole_recovery_interleave_normal = bool(
+                kv_transfer_config.get_from_extra_config(
+                    "kv_hole_recovery_interleave_normal", False
+                )
+            )
+            self._kv_hole_recovery_normal_relief_mode = str(
+                kv_transfer_config.get_from_extra_config(
+                    "kv_hole_recovery_normal_relief_mode", "decode_only"
+                )
+            )
+            if self._kv_hole_recovery_normal_relief_mode != "decode_only":
+                raise ValueError(
+                    "kv_hole_recovery_normal_relief_mode currently supports "
+                    "only 'decode_only'"
+                )
+            self._kv_hole_recovery_max_consecutive_slices = max(
+                1,
+                int(
+                    kv_transfer_config.get_from_extra_config(
+                        "kv_hole_recovery_max_consecutive_slices", 1
+                    )
+                ),
+            )
+            self._kv_hole_recovery_max_normal_relief_steps = max(
+                1,
+                int(
+                    kv_transfer_config.get_from_extra_config(
+                        "kv_hole_recovery_max_normal_relief_steps", 1
+                    )
+                ),
+            )
+            self._kv_hole_recovery_io_decode_relief = bool(
+                kv_transfer_config.get_from_extra_config(
+                    "kv_hole_recovery_io_decode_relief", False
+                )
+            )
+            self._kv_hole_recovery_io_relief_mode = str(
+                kv_transfer_config.get_from_extra_config(
+                    "kv_hole_recovery_io_relief_mode", "decode_only"
+                )
+            )
+            if self._kv_hole_recovery_io_relief_mode != "decode_only":
+                raise ValueError(
+                    "kv_hole_recovery_io_relief_mode currently supports "
+                    "only 'decode_only'"
+                )
+            self._kv_hole_recovery_io_relief_max_steps = max(
+                0,
+                int(
+                    kv_transfer_config.get_from_extra_config(
+                        "kv_hole_recovery_io_relief_max_steps", 0
+                    )
+                ),
+            )
+            if (
+                self._kv_hole_recovery_interleave_normal
+                and self._kv_hole_recovery_io_decode_relief
+            ):
+                raise ValueError(
+                    "fixed recovery interleave and I/O decode relief cannot "
+                    "be enabled together"
+                )
 
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
@@ -682,7 +783,10 @@ class Scheduler(SchedulerInterface):
                 request_id in self._ranged_recovery_ready_set
                 and request_id not in seen
                 and state is not None
-                and state.next_group_index < len(state.groups)
+                and (
+                    state.pipeline_id is not None
+                    or state.next_group_index < len(state.groups)
+                )
                 and request is not None
                 and request.status == RequestStatus.RUNNING
             ):
@@ -691,8 +795,38 @@ class Scheduler(SchedulerInterface):
         self._ranged_recovery_ready = kept
         self._ranged_recovery_ready_set = seen
 
+    def _is_recovery_protected_request(self, request_id: str) -> bool:
+        """Whether a request's block table is owned by live recovery state."""
+        return request_id in self._ranged_recovery_states
+
+    def _is_normal_relief_decode_eligible(self, request: Request) -> bool:
+        """Cheap admission predicate; the normal loop performs final checks."""
+        if (
+            request.status != RequestStatus.RUNNING
+            or self._is_recovery_protected_request(request.request_id)
+            or request.is_prefill_chunk
+            or request.num_computed_tokens < request.num_prompt_tokens
+            or self.current_step < request.next_decode_eligible_step
+        ):
+            return False
+        return not (
+            request.num_output_placeholders > 0
+            and request.num_computed_tokens + 2 - request.num_output_placeholders
+            >= request.num_prompt_tokens + request.max_tokens
+        )
+
+    def _has_normal_relief_decode(self) -> bool:
+        return any(
+            self._is_normal_relief_decode_eligible(request)
+            for request in self.running
+        )
+
     def _select_ranged_recovery_plans(
-        self, token_budget: int, input_budget: int
+        self,
+        token_budget: int,
+        input_budget: int,
+        *,
+        allow_io_defer: bool = False,
     ) -> dict[str, KVRangedPrefillPlan]:
         """Round-robin pack whole recovery groups into one isolated step."""
         self._prune_ranged_recovery_ready()
@@ -702,26 +836,66 @@ class Scheduler(SchedulerInterface):
         if remaining <= 0 or not self._ranged_recovery_ready:
             return {}
 
-        # Streaming range loaders are worker-owned and discover the remaining
-        # holes while this transaction is executing.  Keep the first version
-        # single-request and atomic; ordinary batched ranged requests continue
-        # to use the fair packer below.
-        for request_id in self._ranged_recovery_ready:
-            state = self._ranged_recovery_states[request_id]
-            if state.pipeline_id is None or state.in_flight_execution_id is not None:
-                continue
-            self._ranged_recovery_execution_id += 1
-            execution_id = self._ranged_recovery_execution_id
-            state.in_flight_execution_id = execution_id
-            first_group = state.groups[0]
-            reserved_tokens = min(
-                remaining, state.recoverable_end - state.first_hole_start
+        # Streaming range loaders are worker-owned and discover remaining holes
+        # lazily. Legacy configurations reserve one atomic request. Explicit
+        # slice settings use the same budgeted round-robin admission policy as
+        # ordinary ranged recovery while retaining the recovery-only barrier.
+        pipeline_ready = any(
+            self._ranged_recovery_states[request_id].pipeline_id is not None
+            for request_id in self._ranged_recovery_ready
+        )
+        if pipeline_ready:
+            batched = (
+                self._pipelined_recovery_max_batch_requests > 1
+                or self._pipelined_recovery_slice_groups > 0
+                or self._pipelined_recovery_slice_tokens > 0
             )
-            return {
-                request_id: KVRangedPrefillPlan(
+            max_requests = (
+                self._pipelined_recovery_max_batch_requests if batched else 1
+            )
+            plans: dict[str, KVRangedPrefillPlan] = {}
+            no_progress = 0
+            while (
+                remaining > 0
+                and self._ranged_recovery_ready
+                and len(plans) < max_requests
+            ):
+                request_id = self._ranged_recovery_ready.popleft()
+                self._ranged_recovery_ready.append(request_id)
+                state = self._ranged_recovery_states[request_id]
+                if (
+                    state.pipeline_id is None
+                    or state.in_flight_execution_id is not None
+                    or (
+                        self._kv_hole_recovery_io_decode_relief
+                        and allow_io_defer
+                        and state.readiness.startswith("io_pending")
+                    )
+                ):
+                    no_progress += 1
+                    if no_progress >= len(self._ranged_recovery_ready):
+                        break
+                    continue
+                span = state.recoverable_end - state.first_hole_start
+                per_request_budget = (
+                    self._pipelined_recovery_slice_tokens
+                    if self._pipelined_recovery_slice_tokens > 0
+                    else span
+                )
+                slice_group_budget = self._pipelined_recovery_slice_groups
+                reserved_tokens = min(remaining, span, per_request_budget)
+                if reserved_tokens <= 0:
+                    no_progress += 1
+                    if no_progress >= len(self._ranged_recovery_ready):
+                        break
+                    continue
+                self._ranged_recovery_execution_id += 1
+                execution_id = self._ranged_recovery_execution_id
+                state.in_flight_execution_id = execution_id
+                plans[request_id] = KVRangedPrefillPlan(
                     request_id=request_id,
                     execution_id=execution_id,
-                    ranges=tuple(first_group),
+                    ranges=tuple(state.groups[0]),
                     recoverable_end=state.recoverable_end,
                     group_size=self._ranged_recovery_group_size,
                     block_ids=tuple(
@@ -730,8 +904,20 @@ class Scheduler(SchedulerInterface):
                     ),
                     pipeline_id=state.pipeline_id,
                     reserved_num_tokens=reserved_tokens,
+                    pipeline_slice_index=state.next_group_index,
+                    pipeline_slice_group_budget=(
+                        slice_group_budget
+                    ),
+                    pipeline_slice_token_budget=(
+                        self._pipelined_recovery_slice_tokens
+                    ),
+                    allow_io_defer=allow_io_defer,
                 )
-            }
+                remaining -= reserved_tokens
+                no_progress = 0
+                if not batched:
+                    break
+            return plans
 
         # Runtime budgets are normally immutable, but fail closed if a caller
         # shrinks them after registration and an already-normalized group no
@@ -840,21 +1026,66 @@ class Scheduler(SchedulerInterface):
         profile_recovery_requests: dict[str, dict[str, int]] = {}
         profile_recovery_control_ns = 0
         ranged_prefill_plans: dict[str, KVRangedPrefillPlan] = {}
+        recovery_preemption_protected_skips = 0
 
         # For logging.
         scheduled_timestamp = time.monotonic()
 
         self.kv_cache_manager.new_step_starts()
 
-        # Ranged recovery is a strict barrier: drain all currently ready
-        # recovery work before admitting ordinary prefill/decode.  Packing is
-        # round-robin at the stable range-group granularity so a long request
-        # cannot monopolize an 8192-token step.
+        # Recovery and normal execution use separate model forwards. When
+        # interleave is enabled, one decode-only relief step follows each
+        # bounded recovery slice.
         self._prune_ranged_recovery_ready()
-        recovery_barrier_active = bool(self._ranged_recovery_ready)
-        if recovery_barrier_active and token_budget > 0 and input_budget > 0:
+        recovery_queue_depth_at_start = len(self._ranged_recovery_ready)
+        recovery_ready = recovery_queue_depth_at_start > 0
+        has_relief_decode = self._has_normal_relief_decode()
+        active_recovery_states = [
+            self._ranged_recovery_states[request_id]
+            for request_id in self._ranged_recovery_ready
+            if request_id in self._ranged_recovery_states
+        ]
+        all_recovery_io_pending = bool(active_recovery_states) and all(
+            state.readiness.startswith("io_pending")
+            for state in active_recovery_states
+        )
+        io_relief_limit_open = (
+            self._kv_hole_recovery_io_relief_max_steps == 0
+            or self._kv_hole_recovery_io_relief_steps
+            < self._kv_hole_recovery_io_relief_max_steps
+        )
+        io_decode_relief_active = (
+            recovery_ready
+            and self._kv_hole_recovery_io_decode_relief
+            and all_recovery_io_pending
+            and has_relief_decode
+            and io_relief_limit_open
+        )
+        normal_relief_active = (
+            recovery_ready
+            and self._kv_hole_recovery_interleave_normal
+            and self._kv_hole_recovery_consecutive_slices
+            >= self._kv_hole_recovery_max_consecutive_slices
+            and self._kv_hole_recovery_consecutive_relief_steps
+            < self._kv_hole_recovery_max_normal_relief_steps
+            and has_relief_decode
+        )
+        recovery_barrier_active = recovery_ready and not (
+            normal_relief_active or io_decode_relief_active
+        )
+
+        def schedule_recovery_lane() -> None:
+            nonlocal token_budget, input_budget, prefill_scheduled
+            nonlocal recovery_barrier_active, ranged_prefill_plans
+            if token_budget <= 0 or input_budget <= 0:
+                return
             ranged_prefill_plans = self._select_ranged_recovery_plans(
-                token_budget, input_budget - draft_slots
+                token_budget,
+                input_budget - draft_slots,
+                allow_io_defer=(
+                    self._kv_hole_recovery_io_decode_relief
+                    and has_relief_decode
+                ),
             )
             for request_id, ranged_plan in list(ranged_prefill_plans.items()):
                 request = self.requests.get(request_id)
@@ -906,6 +1137,9 @@ class Scheduler(SchedulerInterface):
             self._prune_ranged_recovery_ready()
             recovery_barrier_active = bool(self._ranged_recovery_ready)
 
+        if recovery_barrier_active:
+            schedule_recovery_lane()
+
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
         defer_prefills = (
@@ -915,7 +1149,11 @@ class Scheduler(SchedulerInterface):
         # First, schedule the RUNNING requests.
         req_index = 0
         while (
-            not recovery_barrier_active
+            (
+                not recovery_barrier_active
+                or normal_relief_active
+                or io_decode_relief_active
+            )
             and req_index < len(self.running)
             and token_budget > 0
         ):
@@ -923,6 +1161,12 @@ class Scheduler(SchedulerInterface):
             recovery_profile: dict[str, int] | None = None
             if input_budget <= draft_slots:
                 break
+
+            if (
+                normal_relief_active or io_decode_relief_active
+            ) and not self._is_normal_relief_decode_eligible(request):
+                req_index += 1
+                continue
 
             if (
                 request.num_output_placeholders > 0
@@ -1146,15 +1390,30 @@ class Scheduler(SchedulerInterface):
                     ):
                         break
 
-                    # The request cannot be scheduled.
-                    # Preempt the lowest-priority request.
+                    # The request cannot be scheduled. Never reclaim a block
+                    # table owned by live recovery state: its worker pipeline
+                    # may still copy into those slots on a later slice.
+                    preemption_candidates = [
+                        candidate
+                        for candidate in self.running
+                        if not self._is_recovery_protected_request(
+                            candidate.request_id
+                        )
+                    ]
+                    recovery_preemption_protected_skips += (
+                        len(self.running) - len(preemption_candidates)
+                    )
+                    if not preemption_candidates:
+                        break
+
+                    # Preempt the lowest-priority unprotected request.
                     if self.policy == SchedulingPolicy.PRIORITY:
                         preempted_req = max(
-                            self.running,
+                            preemption_candidates,
                             key=lambda r: (r.priority, r.arrival_time),
                         )
                     else:
-                        preempted_req = self.running[-1]
+                        preempted_req = preemption_candidates[-1]
 
                     # A deferred free will not help with immediate allocation.
                     if not self._request_blocks_can_be_freed(preempted_req):
@@ -1186,7 +1445,10 @@ class Scheduler(SchedulerInterface):
                                 )
                                 encoder_compute_budget += num_embeds_to_restore
                     else:
-                        preempted_req = self.running.pop()
+                        victim_index = self.running.index(preempted_req)
+                        del self.running[victim_index]
+                        if victim_index < req_index:
+                            req_index -= 1
 
                     self._preempt_request(
                         preempted_req,
@@ -1256,6 +1518,17 @@ class Scheduler(SchedulerInterface):
                     if self.ec_connector is not None:
                         self.ec_connector.update_state_after_alloc(request, i)
 
+        # A relief candidate can become ineligible or fail allocation after
+        # lane selection. Fall back to recovery in this same scheduler call so
+        # an enabled interleave policy never emits an empty step.
+        if (
+            normal_relief_active or io_decode_relief_active
+        ) and not num_scheduled_tokens:
+            normal_relief_active = False
+            io_decode_relief_active = False
+            recovery_barrier_active = True
+            schedule_recovery_lane()
+
         # Record the LoRAs in scheduled_running_reqs
         scheduled_loras: set[int] = set()
         if self.lora_config:
@@ -1271,6 +1544,8 @@ class Scheduler(SchedulerInterface):
             not preempted_reqs
             and not ranged_prefill_plans
             and not recovery_barrier_active
+            and not normal_relief_active
+            and not io_decode_relief_active
             and self._pause_state == PauseState.UNPAUSED
         ):
             step_skipped_waiting = create_request_queue(self.policy)
@@ -1874,6 +2149,95 @@ class Scheduler(SchedulerInterface):
             )
         )
 
+        if ranged_prefill_plans:
+            recovery_schedule_lane = "recovery"
+        elif io_decode_relief_active and num_scheduled_tokens:
+            recovery_schedule_lane = "io_decode_relief"
+        elif normal_relief_active and num_scheduled_tokens:
+            recovery_schedule_lane = "normal_relief"
+        else:
+            recovery_schedule_lane = "normal"
+
+        if self._kv_hole_recovery_interleave_normal:
+            if recovery_schedule_lane == "recovery":
+                self._kv_hole_recovery_consecutive_slices += 1
+                self._kv_hole_recovery_consecutive_relief_steps = 0
+            elif recovery_schedule_lane == "normal_relief":
+                self._kv_hole_recovery_consecutive_relief_steps += 1
+                self._kv_hole_recovery_consecutive_slices = 0
+            elif not self._ranged_recovery_ready:
+                self._kv_hole_recovery_consecutive_slices = 0
+                self._kv_hole_recovery_consecutive_relief_steps = 0
+
+            if recovery_queue_depth_at_start or recovery_schedule_lane != "normal":
+                logger.info(
+                    "KV_HOLE_INTERLEAVE step_id=%d lane=%s reason=%s "
+                    "recovery_queue_depth=%d recovery_request_ids=%s "
+                    "normal_request_ids=%s recovery_tokens=%d "
+                    "normal_decode_tokens=%d protected_preemption_skips=%d "
+                    "timestamp=%.9f",
+                    self.current_step,
+                    recovery_schedule_lane,
+                    (
+                        "bounded_recovery_slice"
+                        if recovery_schedule_lane == "recovery"
+                        else "post_recovery_decode_relief"
+                        if recovery_schedule_lane == "normal_relief"
+                        else "no_recovery_ready"
+                    ),
+                    recovery_queue_depth_at_start,
+                    list(ranged_prefill_plans),
+                    (
+                        list(num_scheduled_tokens)
+                        if recovery_schedule_lane == "normal_relief"
+                        else []
+                    ),
+                    (
+                        sum(num_scheduled_tokens.values())
+                        if recovery_schedule_lane == "recovery"
+                        else 0
+                    ),
+                    (
+                        sum(num_scheduled_tokens.values())
+                        if recovery_schedule_lane == "normal_relief"
+                        else 0
+                    ),
+                    recovery_preemption_protected_skips,
+                    time.monotonic(),
+                )
+
+        if self._kv_hole_recovery_io_decode_relief:
+            if recovery_schedule_lane == "io_decode_relief":
+                self._kv_hole_recovery_io_relief_steps += 1
+            else:
+                self._kv_hole_recovery_io_relief_steps = 0
+            if recovery_queue_depth_at_start or recovery_schedule_lane != "normal":
+                pending = {
+                    request_id: self._ranged_recovery_states[request_id].readiness
+                    for request_id in self._ranged_recovery_ready
+                    if request_id in self._ranged_recovery_states
+                }
+                logger.info(
+                    "KV_HOLE_IO_DECODE_RELIEF step_id=%d lane=%s "
+                    "pending=%s normal_request_ids=%s decode_tokens=%d "
+                    "consecutive_steps=%d timestamp=%.9f",
+                    self.current_step,
+                    recovery_schedule_lane,
+                    pending,
+                    (
+                        list(num_scheduled_tokens)
+                        if recovery_schedule_lane == "io_decode_relief"
+                        else []
+                    ),
+                    (
+                        sum(num_scheduled_tokens.values())
+                        if recovery_schedule_lane == "io_decode_relief"
+                        else 0
+                    ),
+                    self._kv_hole_recovery_io_relief_steps,
+                    time.monotonic(),
+                )
+
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
@@ -1886,6 +2250,8 @@ class Scheduler(SchedulerInterface):
             preempted_req_ids=self.reset_preempted_req_ids,
             model_runner_reset_req_ids=model_runner_reset_req_ids,
             ranged_prefill_plans=ranged_prefill_plans,
+            recovery_schedule_lane=recovery_schedule_lane,
+            recovery_queue_depth=recovery_queue_depth_at_start,
             # finished_req_ids is an existing state in the scheduler,
             # instead of being newly scheduled in this step.
             # It contains the request IDs that are finished in between
@@ -1989,6 +2355,17 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
+        if self._is_recovery_protected_request(request.request_id):
+            logger.error(
+                "KV_HOLE_INTERLEAVE protected_preemption_violation "
+                "request_id=%s timestamp=%.9f",
+                request.request_id,
+                time.monotonic(),
+            )
+            raise RuntimeError(
+                f"Cannot preempt request with live recovery state: "
+                f"{request.request_id}"
+            )
         self._model_runner_reset_req_ids.discard(request.request_id)
         self._kv_hole_recovery_plans.pop(request.request_id, None)
         self._discard_ranged_recovery_state(request.request_id)
@@ -2440,6 +2817,25 @@ class Scheduler(SchedulerInterface):
         ranged_completed = model_runner_output.ranged_prefill_completed
         pipelined_completed = model_runner_output.pipelined_prefill_completed
         ranged_rejected = model_runner_output.ranged_prefill_rejected
+        readiness_now = time.monotonic()
+        for req_id, readiness in (
+            model_runner_output.pipelined_recovery_readiness.items()
+        ):
+            state = self._ranged_recovery_states.get(req_id)
+            if state is None:
+                continue
+            if readiness not in {
+                "unknown",
+                "io_pending_read",
+                "io_pending_copy",
+                "compute_ready",
+            }:
+                raise RuntimeError(
+                    f"Invalid pipelined recovery readiness for {req_id}: "
+                    f"{readiness}"
+                )
+            state.readiness = readiness
+            state.readiness_updated_at = readiness_now
         if scheduler_output.ranged_prefill_plans:
             scheduled_ranged = set(scheduler_output.ranged_prefill_plans)
             acknowledged_ranged = (
@@ -2476,6 +2872,58 @@ class Scheduler(SchedulerInterface):
                     f"Missing pipelined recovery state for {req_id}/"
                     f"{completion.execution_id}"
                 )
+            if completion.slice_index != scheduled_plan.pipeline_slice_index:
+                raise RuntimeError(
+                    "Out-of-order pipelined recovery slice for request "
+                    f"{req_id}: got {completion.slice_index}, expected "
+                    f"{scheduled_plan.pipeline_slice_index}"
+                )
+            state.in_flight_execution_id = None
+            if completion.io_pending:
+                if (
+                    completion.is_final_slice
+                    or completion.slice_group_count
+                    or completion.slice_recomputed_tokens
+                    or completion.slice_holes
+                    or completion.pending_stage
+                    not in {"io_pending_read", "io_pending_copy"}
+                ):
+                    raise RuntimeError(
+                        f"Invalid deferred I/O completion for {req_id}: "
+                        f"{completion}"
+                    )
+                state.readiness = completion.pending_stage
+                state.readiness_updated_at = time.monotonic()
+                logger.info(
+                    "KV_HOLE_PIPELINE_READINESS request_id=%s slice_index=%d "
+                    "status=%s source=recovery_probe timestamp=%.9f",
+                    req_id,
+                    completion.slice_index,
+                    completion.pending_stage,
+                    state.readiness_updated_at,
+                )
+                continue
+            if not completion.is_final_slice:
+                state.next_group_index = completion.slice_index + 1
+                state.readiness = completion.next_readiness
+                state.readiness_updated_at = time.monotonic()
+                logger.info(
+                    "KV_HOLE_RECOVERY_SLICE request_id=%s execution_id=%d "
+                    "slice_index=%d slice_groups=%d slice_tokens=%d "
+                    "cumulative_groups=%d final=false timestamp=%.9f",
+                    req_id,
+                    completion.execution_id,
+                    completion.slice_index,
+                    completion.slice_group_count,
+                    completion.slice_recomputed_tokens,
+                    completion.group_count,
+                    time.monotonic(),
+                )
+                continue
+            if completion.recoverable_end is None:
+                raise RuntimeError(
+                    f"Final pipelined recovery for {req_id} has no recoverable_end"
+                )
             request.num_computed_tokens = completion.recoverable_end
             self._kv_hole_recovery_plans.pop(req_id, None)
             self._discard_ranged_recovery_state(req_id)
@@ -2493,6 +2941,18 @@ class Scheduler(SchedulerInterface):
                 completion.loaded_ranges,
                 completion.recoverable_end,
                 completion.recomputed_tokens,
+                completion.group_count,
+                completed_at,
+            )
+            logger.info(
+                "KV_HOLE_RECOVERY_SLICE request_id=%s execution_id=%d "
+                "slice_index=%d slice_groups=%d slice_tokens=%d "
+                "cumulative_groups=%d final=true timestamp=%.9f",
+                req_id,
+                completion.execution_id,
+                completion.slice_index,
+                completion.slice_group_count,
+                completion.slice_recomputed_tokens,
                 completion.group_count,
                 completed_at,
             )

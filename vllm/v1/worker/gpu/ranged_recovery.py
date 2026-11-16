@@ -11,7 +11,7 @@ mapping through :mod:`vllm.forward_context`.
 import inspect
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
@@ -43,6 +43,43 @@ class KVRangeExecutionGroup:
     gpu_copy_completion: Any = None
     kv_scatter_done: Any = None
 
+
+@dataclass
+class PipelinedRecoveryProgress:
+    """Worker-owned progress retained across streaming recovery slices."""
+
+    request_id: str
+    pipeline_id: str
+    pipeline: Any
+    scan_index: int = 0
+    slice_index: int = 0
+    loaded_indices: list[int] = field(default_factory=list)
+    pending_tail_holes: list[int] = field(default_factory=list)
+    ready_holes: list[int] = field(default_factory=list)
+    holes: list[tuple[int, int]] = field(default_factory=list)
+    recomputed_tokens: int = 0
+    group_count: int = 0
+    wait_read_ns: int = 0
+    wait_copy_ns: int = 0
+    group_size: int = 4
+    recoverable_end: int = 0
+
+    def promote_pending_tail_holes(self) -> None:
+        """Make terminal failed chunks schedulable for recomputation.
+
+        A failed run is normally promoted when the scanner encounters the
+        next successfully loaded chunk.  At end-of-range there is no such
+        sentinel, so leaving the run in ``pending_tail_holes`` would let the
+        pipeline report final completion without ever recomputing or repair-
+        storing those chunks.
+        """
+        if not self.pending_tail_holes:
+            return
+        for hole_index in self.pending_tail_holes:
+            chunk = self.pipeline.chunks[hole_index]
+            self.holes.append((chunk.start, chunk.end))
+        self.ready_holes.extend(self.pending_tail_holes)
+        self.pending_tail_holes.clear()
 
 class RangedForwardImplementation(StrEnum):
     """Available ranged-forward implementations during migration."""

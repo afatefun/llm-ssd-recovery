@@ -285,6 +285,7 @@ def _set_up_v2_multi_ranged_recovery(
     tmp_path,
     *,
     num_holes: int = 2,
+    num_requests: int = 2,
     max_num_batched_tokens: int | None = None,
 ):
     (tmp_path / "config.json").write_text(
@@ -309,7 +310,7 @@ def _set_up_v2_multi_ranged_recovery(
     recoverable_blocks = 2 * num_holes + 1
     requests = [
         create_request(num_tokens=(recoverable_blocks + 1) * block_size)
-        for _ in range(2)
+        for _ in range(num_requests)
     ]
     for request in requests:
         scheduler.add_request(request)
@@ -630,6 +631,297 @@ def test_v2_batched_segment_batches_two_requests_and_prioritizes_recovery(tmp_pa
         request.request_id not in scheduler._kv_hole_recovery_plans
         for request in requests
     )
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_pipelined_segment_batches_four_partial_slices_and_commits_final(
+    tmp_path,
+):
+    scheduler, requests, _ = _set_up_v2_multi_ranged_recovery(
+        tmp_path, num_requests=4, num_holes=8, max_num_batched_tokens=8192
+    )
+    scheduler._pipelined_recovery_max_batch_requests = 4
+    scheduler._pipelined_recovery_slice_groups = 2
+    scheduler._pipelined_recovery_slice_tokens = 2048
+    for request in requests:
+        state = scheduler._ranged_recovery_states[request.request_id]
+        state.pipeline_id = f"pipe-{request.request_id}"
+        state.groups = (state.groups[0],)
+        state.next_group_index = 0
+
+    first = scheduler.schedule()
+    assert set(first.ranged_prefill_plans) == {
+        request.request_id for request in requests
+    }
+    assert sum(first.num_scheduled_tokens.values()) <= 8192
+    for request in requests:
+        plan = first.ranged_prefill_plans[request.request_id]
+        assert plan.pipeline_slice_group_budget == 2
+        assert plan.pipeline_slice_token_budget == 2048
+        assert plan.pipeline_slice_index == 0
+
+    first_result = create_model_runner_output(requests)
+    first_result.sampled_token_ids = [[] for _ in requests]
+    first_result.pipelined_prefill_completed = {
+        request.request_id: KVPipelinedRecoveryCompletion(
+            execution_id=first.ranged_prefill_plans[request.request_id].execution_id,
+            recoverable_end=None,
+            is_final_slice=False,
+            slice_index=0,
+            slice_group_count=2,
+            slice_recomputed_tokens=2048,
+            group_count=2,
+            recomputed_tokens=2048,
+        )
+        for request in requests
+    }
+    scheduler.update_from_output(first, first_result)
+    assert all(
+        request.num_computed_tokens == scheduler.block_size for request in requests
+    )
+
+    second = scheduler.schedule()
+    assert set(second.ranged_prefill_plans) == {
+        request.request_id for request in requests
+    }
+    assert all(
+        plan.pipeline_slice_index == 1
+        for plan in second.ranged_prefill_plans.values()
+    )
+    second_result = create_model_runner_output(requests)
+    second_result.sampled_token_ids = [[] for _ in requests]
+    second_result.pipelined_prefill_completed = {
+        request.request_id: KVPipelinedRecoveryCompletion(
+            execution_id=second.ranged_prefill_plans[request.request_id].execution_id,
+            recoverable_end=request.num_prompt_tokens - scheduler.block_size,
+            is_final_slice=True,
+            slice_index=1,
+        )
+        for request in requests
+    }
+    scheduler.update_from_output(second, second_result)
+    assert all(
+        request.request_id not in scheduler._ranged_recovery_states
+        for request in requests
+    )
+
+
+def _add_running_decode(scheduler: Scheduler, *, num_tokens: int | None = None):
+    block_size = scheduler.block_size
+    request = create_request(
+        num_tokens=num_tokens or 2 * block_size,
+        max_tokens=16,
+        block_size=block_size,
+    )
+    scheduler.add_request(request)
+    assert scheduler.waiting.pop_request() is request
+    blocks = scheduler.kv_cache_manager.allocate_slots(
+        request, request.num_prompt_tokens
+    )
+    assert blocks is not None
+    request.status = RequestStatus.RUNNING
+    request.num_computed_tokens = request.num_prompt_tokens
+    request.append_output_token_ids([123])
+    scheduler.running.append(request)
+    return request
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_pipelined_recovery_interleaves_decode_only_relief(tmp_path):
+    scheduler, recovery, _ = _set_up_v2_sync_hole_recovery(
+        tmp_path, with_plan=False, pipelined_segment=True
+    )
+    scheduler._pipelined_recovery_slice_groups = 1
+    scheduler._pipelined_recovery_slice_tokens = scheduler.block_size
+    scheduler._kv_hole_recovery_interleave_normal = True
+    normal = _add_running_decode(scheduler)
+
+    first = scheduler.schedule()
+    assert first.recovery_schedule_lane == "recovery"
+    assert set(first.ranged_prefill_plans) == {recovery.request_id}
+    assert normal.request_id not in first.num_scheduled_tokens
+
+    first_result = create_model_runner_output([recovery])
+    first_result.sampled_token_ids = [[]]
+    first_result.pipelined_prefill_completed = {
+        recovery.request_id: KVPipelinedRecoveryCompletion(
+            execution_id=first.ranged_prefill_plans[
+                recovery.request_id
+            ].execution_id,
+            recoverable_end=None,
+            is_final_slice=False,
+            slice_index=0,
+            slice_group_count=1,
+            slice_recomputed_tokens=scheduler.block_size,
+            group_count=1,
+            recomputed_tokens=scheduler.block_size,
+        )
+    }
+    scheduler.update_from_output(first, first_result)
+
+    relief = scheduler.schedule()
+    assert relief.recovery_schedule_lane == "normal_relief"
+    assert not relief.ranged_prefill_plans
+    assert set(relief.num_scheduled_tokens) == {normal.request_id}
+    assert recovery.request_id not in relief.num_scheduled_tokens
+
+    second = scheduler.schedule()
+    assert second.recovery_schedule_lane == "recovery"
+    assert set(second.ranged_prefill_plans) == {recovery.request_id}
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_recovery_interleave_skips_prefill_and_waiting_requests(tmp_path):
+    scheduler, recovery, _ = _set_up_v2_sync_hole_recovery(
+        tmp_path, with_plan=False, pipelined_segment=True
+    )
+    scheduler._pipelined_recovery_slice_groups = 1
+    scheduler._pipelined_recovery_slice_tokens = scheduler.block_size
+    scheduler._kv_hole_recovery_interleave_normal = True
+    scheduler._kv_hole_recovery_consecutive_slices = 1
+
+    prefill = create_request(num_tokens=2 * scheduler.block_size)
+    scheduler.add_request(prefill)
+    assert scheduler.waiting.pop_request() is prefill
+    prefill.status = RequestStatus.RUNNING
+    scheduler.running.append(prefill)
+    waiting = create_request(num_tokens=2 * scheduler.block_size)
+    scheduler.add_request(waiting)
+
+    output = scheduler.schedule()
+    assert output.recovery_schedule_lane == "recovery"
+    assert set(output.ranged_prefill_plans) == {recovery.request_id}
+    assert prefill.request_id not in output.num_scheduled_tokens
+    assert waiting.request_id not in output.num_scheduled_tokens
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_recovery_request_is_never_a_preemption_candidate(tmp_path):
+    scheduler, recovery, _ = _set_up_v2_sync_hole_recovery(
+        tmp_path, with_plan=False, pipelined_segment=True
+    )
+    normal = _add_running_decode(scheduler)
+    candidates = [
+        request
+        for request in scheduler.running
+        if not scheduler._is_recovery_protected_request(request.request_id)
+    ]
+    assert normal in candidates
+    assert recovery not in candidates
+
+    scheduler._pipelined_recovery_slice_groups = 1
+    scheduler._pipelined_recovery_slice_tokens = scheduler.block_size
+    scheduler._kv_hole_recovery_interleave_normal = True
+    scheduler._kv_hole_recovery_consecutive_slices = 1
+    assert scheduler._is_normal_relief_decode_eligible(normal), (
+        normal.status,
+        normal.is_prefill_chunk,
+        normal.num_computed_tokens,
+        normal.num_prompt_tokens,
+        normal.next_decode_eligible_step,
+        scheduler.current_step,
+    )
+    original_allocate = scheduler.kv_cache_manager.allocate_slots
+
+    def fail_normal_allocation(request, *args, **kwargs):
+        if request is normal:
+            return None
+        return original_allocate(request, *args, **kwargs)
+
+    with patch.object(
+        scheduler.kv_cache_manager,
+        "allocate_slots",
+        side_effect=fail_normal_allocation,
+    ):
+        output = scheduler.schedule()
+
+    assert output.recovery_schedule_lane == "recovery"
+    assert recovery.request_id in scheduler._ranged_recovery_states
+    assert recovery.status == RequestStatus.RUNNING
+    # The failed relief allocation must not fall through to preempting the
+    # protected recovery request. Keeping the normal request runnable lets a
+    # later relief step retry after recovery makes progress.
+    assert normal.status == RequestStatus.RUNNING
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_io_relief_runs_until_recovery_becomes_ready(tmp_path):
+    scheduler, recovery, _ = _set_up_v2_sync_hole_recovery(
+        tmp_path, with_plan=False, pipelined_segment=True
+    )
+    scheduler._kv_hole_recovery_io_decode_relief = True
+    normal = _add_running_decode(scheduler)
+    state = scheduler._ranged_recovery_states[recovery.request_id]
+    state.readiness = "io_pending_read"
+
+    first = scheduler.schedule()
+    assert first.recovery_schedule_lane == "io_decode_relief"
+    assert set(first.num_scheduled_tokens) == {normal.request_id}
+    assert not first.ranged_prefill_plans
+
+    first_result = create_model_runner_output([normal])
+    first_result.pipelined_recovery_readiness = {
+        recovery.request_id: "io_pending_copy"
+    }
+    scheduler.update_from_output(first, first_result)
+    second = scheduler.schedule()
+    assert second.recovery_schedule_lane == "io_decode_relief"
+
+    second_result = create_model_runner_output([normal])
+    second_result.pipelined_recovery_readiness = {
+        recovery.request_id: "compute_ready"
+    }
+    scheduler.update_from_output(second, second_result)
+    ready = scheduler.schedule()
+    assert ready.recovery_schedule_lane == "recovery"
+    assert set(ready.ranged_prefill_plans) == {recovery.request_id}
+    assert normal.request_id not in ready.num_scheduled_tokens
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_io_pending_without_decode_blocks_in_recovery_worker(tmp_path):
+    scheduler, recovery, _ = _set_up_v2_sync_hole_recovery(
+        tmp_path, with_plan=False, pipelined_segment=True
+    )
+    scheduler._kv_hole_recovery_io_decode_relief = True
+    state = scheduler._ranged_recovery_states[recovery.request_id]
+    state.readiness = "io_pending_read"
+
+    output = scheduler.schedule()
+
+    assert output.recovery_schedule_lane == "recovery"
+    plan = output.ranged_prefill_plans[recovery.request_id]
+    assert not plan.allow_io_defer
+
+
+@pytest.mark.skip_global_cleanup
+def test_v2_deferred_io_completion_does_not_advance_slice(tmp_path):
+    scheduler, recovery, _ = _set_up_v2_sync_hole_recovery(
+        tmp_path, with_plan=False, pipelined_segment=True
+    )
+    scheduler._kv_hole_recovery_io_decode_relief = True
+    _add_running_decode(scheduler)
+    output = scheduler.schedule()
+    plan = output.ranged_prefill_plans[recovery.request_id]
+    result = create_model_runner_output([recovery])
+    result.sampled_token_ids = [[]]
+    result.pipelined_prefill_completed = {
+        recovery.request_id: KVPipelinedRecoveryCompletion(
+            execution_id=plan.execution_id,
+            is_final_slice=False,
+            slice_index=plan.pipeline_slice_index,
+            io_pending=True,
+            pending_stage="io_pending_read",
+            next_readiness="io_pending_read",
+        )
+    }
+
+    scheduler.update_from_output(output, result)
+
+    state = scheduler._ranged_recovery_states[recovery.request_id]
+    assert state.next_group_index == plan.pipeline_slice_index
+    assert state.in_flight_execution_id is None
+    assert state.readiness == "io_pending_read"
 
 
 @pytest.mark.skip_global_cleanup

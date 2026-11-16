@@ -302,14 +302,22 @@ class KVPipelinedRecoveryRegistration:
 
 @dataclass
 class KVPipelinedRecoveryCompletion:
-    """Actual ranges committed by an atomic pipelined recovery step."""
+    """Progress acknowledged by one pipelined recovery scheduler slice."""
 
     execution_id: int
     holes: list[tuple[int, int]] = field(default_factory=list)
     loaded_ranges: list[tuple[int, int]] = field(default_factory=list)
-    recoverable_end: int = 0
+    recoverable_end: int | None = 0
     recomputed_tokens: int = 0
     group_count: int = 0
+    is_final_slice: bool = True
+    slice_index: int = 0
+    slice_holes: list[tuple[int, int]] = field(default_factory=list)
+    slice_recomputed_tokens: int = 0
+    slice_group_count: int = 0
+    io_pending: bool = False
+    pending_stage: str | None = None
+    next_readiness: str = "unknown"
 
 
 @dataclass
@@ -410,6 +418,9 @@ class ModelRunnerOutput:
     pipelined_prefill_completed: dict[str, KVPipelinedRecoveryCompletion] = field(
         default_factory=dict
     )
+    # Worker-side non-blocking readiness observations. Normal decode steps use
+    # these hints to end I/O relief as soon as recovery compute becomes ready.
+    pipelined_recovery_readiness: dict[str, str] = field(default_factory=dict)
 
     # Requests whose scheduled work was not executed because a synchronous
     # KV-load failure caused the whole TP batch to skip model forward.  This
