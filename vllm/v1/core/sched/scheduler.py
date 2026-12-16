@@ -2924,7 +2924,7 @@ class Scheduler(SchedulerInterface):
                 raise RuntimeError(
                     f"Final pipelined recovery for {req_id} has no recoverable_end"
                 )
-            request.num_computed_tokens = completion.recoverable_end
+            self._set_recovered_num_computed_tokens(request, completion.recoverable_end)
             self._kv_hole_recovery_plans.pop(req_id, None)
             self._discard_ranged_recovery_state(req_id)
             self._ranged_recovery_disabled_req_ids.discard(req_id)
@@ -2995,7 +2995,9 @@ class Scheduler(SchedulerInterface):
             state.in_flight_execution_id = None
             if not scheduled_plan.is_final_slice:
                 continue
-            request.num_computed_tokens = scheduled_plan.recoverable_end
+            self._set_recovered_num_computed_tokens(
+                request, scheduled_plan.recoverable_end
+            )
             self._kv_hole_recovery_plans.pop(req_id, None)
             self._discard_ranged_recovery_state(req_id)
             self._ranged_recovery_disabled_req_ids.discard(req_id)
@@ -4401,6 +4403,14 @@ class Scheduler(SchedulerInterface):
                 time.monotonic(),
             )
 
+    def _set_recovered_num_computed_tokens(
+        self, request: Request, recovered_tokens: int
+    ) -> None:
+        # Sampling after a full KV hit requires recomputing the last token.
+        request.num_computed_tokens = min(recovered_tokens, request.num_tokens - 1)
+        if self.use_v2_model_runner and request.num_computed_tokens != recovered_tokens:
+            self._model_runner_reset_req_ids.add(request.request_id)
+
     def _advance_kv_hole_recovery(
         self, request: Request, num_computed_tokens: int
     ) -> int:
@@ -4431,6 +4441,8 @@ class Scheduler(SchedulerInterface):
         if advanced >= plan.recoverable_end or (
             not plan.holes and not plan.loaded_ranges
         ):
+            self._set_recovered_num_computed_tokens(request, advanced)
+            advanced = request.num_computed_tokens
             self._kv_hole_recovery_plans.pop(request.request_id, None)
             self._discard_ranged_recovery_state(request.request_id)
             self._ranged_recovery_disabled_req_ids.discard(request.request_id)

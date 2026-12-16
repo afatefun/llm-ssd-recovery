@@ -84,6 +84,34 @@ def test_running_request_recomputes_hole_then_skips_loaded_suffix(
     assert request.request_id not in scheduler._kv_hole_recovery_plans
 
 
+def test_sequential_full_prompt_recovery_schedules_first_token(scheduler: Scheduler):
+    request = create_request(num_tokens=5 * scheduler.block_size)
+    scheduler.add_request(request)
+    initial_output = scheduler.schedule()
+    initial_result = create_model_runner_output([request])
+    initial_result.sampled_token_ids = [[]]
+    scheduler.update_from_output(initial_output, initial_result)
+
+    suffix_start = 2 * scheduler.block_size
+    request.num_computed_tokens = suffix_start
+    scheduler._register_kv_hole_recovery_plans(
+        [
+            KVHoleRecoveryPlan(
+                request_id=request.request_id,
+                recoverable_end=request.num_prompt_tokens,
+                holes=[],
+                loaded_ranges=[(suffix_start, request.num_prompt_tokens)],
+            )
+        ]
+    )
+
+    assert scheduler._advance_kv_hole_recovery(request, suffix_start) == (
+        request.num_prompt_tokens - 1
+    )
+    first_token_output = scheduler.schedule()
+    assert first_token_output.num_scheduled_tokens[request.request_id] == 1
+
+
 def test_running_request_repeats_alternating_hole_recovery(
     scheduler: Scheduler,
 ):
@@ -260,6 +288,87 @@ def test_v2_pipelined_recovery_commits_actual_completion_atomically(tmp_path):
     assert request.num_computed_tokens == 5 * block_size
     assert request.request_id not in scheduler._kv_hole_recovery_plans
     assert request.request_id not in scheduler._ranged_recovery_states
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("execution", ["pipelined_segment", "batched_segment"])
+def test_v2_full_prompt_hole_recovery_schedules_first_token(tmp_path, execution):
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}'
+    )
+    scheduler = create_scheduler(
+        create_vllm_config(
+            model=str(tmp_path),
+            kv_load_failure_policy="recompute",
+            kv_connector_extra_config={
+                "kv_hole_recovery_execution": execution,
+                "kv_hole_recovery_group_size": 4,
+            },
+        )
+    )
+    scheduler.use_v2_model_runner = True
+    block_size = scheduler.block_size
+    request = create_request(num_tokens=5 * block_size)
+    scheduler.add_request(request)
+    initial_output = scheduler.schedule()
+    block_ids = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    failed_output = create_model_runner_output(
+        [request], invalid_block_ids={block_ids[0][1]}
+    )
+    failed_output.sampled_token_ids = [[]]
+    assert failed_output.kv_connector_output is not None
+    if execution == "pipelined_segment":
+        failed_output.kv_connector_output.pipelined_recovery_registrations = [
+            KVPipelinedRecoveryRegistration(
+                request_id=request.request_id,
+                pipeline_id=request.request_id,
+                expected_range=(0, request.num_prompt_tokens),
+                first_failed_range=(block_size, 2 * block_size),
+                reserved_end=request.num_prompt_tokens,
+            )
+        ]
+    else:
+        failed_output.kv_connector_output.hole_recovery_plans = [
+            KVHoleRecoveryPlan(
+                request_id=request.request_id,
+                recoverable_end=request.num_prompt_tokens,
+                holes=[(block_size, 2 * block_size)],
+                loaded_ranges=[(2 * block_size, request.num_prompt_tokens)],
+            )
+        ]
+    scheduler.update_from_output(initial_output, failed_output)
+
+    recovery_output = scheduler.schedule()
+    recovery_result = create_model_runner_output([request])
+    recovery_result.sampled_token_ids = [[]]
+    if execution == "pipelined_segment":
+        plan = recovery_output.ranged_prefill_plans[request.request_id]
+        recovery_result.pipelined_prefill_completed = {
+            request.request_id: KVPipelinedRecoveryCompletion(
+                execution_id=plan.execution_id,
+                holes=[(block_size, 2 * block_size)],
+                loaded_ranges=[(2 * block_size, request.num_prompt_tokens)],
+                recoverable_end=request.num_prompt_tokens,
+                recomputed_tokens=block_size,
+                group_count=1,
+            )
+        }
+    else:
+        plan = recovery_output.ranged_prefill_plans[request.request_id]
+        recovery_result.ranged_prefill_completed = {
+            request.request_id: plan.execution_id
+        }
+    scheduler.update_from_output(recovery_output, recovery_result)
+
+    assert request.num_computed_tokens == request.num_prompt_tokens - 1
+    first_token_output = scheduler.schedule()
+    assert first_token_output.num_scheduled_tokens[request.request_id] == 1
+    assert first_token_output.model_runner_reset_req_ids == {request.request_id}
+    scheduler.update_from_output(
+        first_token_output, create_model_runner_output([request], token_id=7)
+    )
+    assert request.num_output_tokens == 1
+    assert request.request_id not in scheduler._kv_hole_recovery_completed_at
 
 
 @pytest.mark.skip_global_cleanup
